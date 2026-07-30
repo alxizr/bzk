@@ -73,7 +73,7 @@ are `apps/api/.env.local` and `apps/web/.env.local`.
 npm run typecheck    # 7 packages
 npm run lint         # 6 packages
 npm run build        # 7 packages
-npm run test         # 229 tests, ~10s
+npm run test         # 325 tests, well under a minute
 npm run format:check # must be clean
 ```
 

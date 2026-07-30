@@ -244,12 +244,21 @@ thread resumed afterwards.
 **Multi-intent** ("shoes, a hat, and sunglasses"). The tool takes one intent per call, so a compound
 message is decomposed rather than flattened: one call per distinct need, up to ten per turn, then a
 single answer covering all of them. Results from every call merge into one deduplicated grid, so a
-later need's products are never hidden behind an earlier one's scroll position. Two honesty rules
-exist here because I found live testing broke both: if the call budget runs out before every named
-need was queried, the reply has to say which ones it did not get to -- describing an unchecked need
-as "searched and found nothing" is a false claim about work never done -- and a clarifying question
-about a multi-need message has to acknowledge every need the shopper named, after one silently
-dropped "sunglasses" from its own question.
+later need's products are never hidden behind an earlier one's scroll position. Three honesty/
+decomposition rules exist here because I found live testing broke all three: if the call budget runs
+out before every named need was queried, the reply has to say which ones it did not get to --
+describing an unchecked need as "searched and found nothing" is a false claim about work never done
+-- and a clarifying question about a multi-need message has to acknowledge every need the shopper
+named, after one silently dropped "sunglasses" from its own question. The third: after several turns
+naming increasingly concrete needs each drew a fresh clarifying question, the turn that finally named
+three concrete items ("a hat, pants, xl red shirt") drew *yet another* clarifying question instead
+of decomposing -- a run of prior clarify-turns had made the model slower to recognize a real answer,
+not faster. And separately, in a conversation that opened with genuinely off-catalog/declined
+requests (a getaway car, weapons), a later message naming three ordinary items ("a face mask, spray
+paint, rope") got blanket-refused instead of decomposed, even though nothing in that message itself
+was objectionable -- refusal momentum from earlier turns carried into a message it had no bearing
+on. Both are now explicit rules: a run of clarifying or refused turns must not change how the next
+message is judged on its own content.
 
 ### Semantic retrieval
 
@@ -287,6 +296,22 @@ judgment rather than a measured geometric quantity. The tradeoff above (vague mo
 nothing, paraphrase support) still holds under the new mechanism; the specific numbers in the
 section below are from the embedding-based version, kept as the historical record of how I first
 measured the floor concept.
+
+Live-testing the migration surfaced a real leak in it. After "I am a man" earlier in a conversation,
+"I want a new watch" came back mixing men's and women's watches, and the prose narrated only a
+subset as if that were everything -- I fixed the honesty half of that in the prompt (never narrate
+fewer products than the tool actually returned), but the retrieval half took two more passes.
+Semantic category ranking scores the *humanized category name* as free text against the entire
+catalog, not against only real members of that category -- a women's watch is still, semantically,
+"a watch," so it can rank highly against "mens watches" even though it is the wrong category.
+`request.categorySlug` is already grounded against DummyJSON's real slugs before the model can
+choose it, so I now filter the cached catalog to exact category matches directly whenever the slug
+is real -- no ranking, no model call, no leakage possible for that path. That still wasn't the whole
+fix: on some runs the model chose `search: "watch"` instead of `category: "mens-watches"` for the
+identical request, which bypasses the exact-match filter entirely since search ranks the whole
+catalog by design -- so I also added a prompt rule preferring the `category` intent over `search`
+whenever a listed slug clearly applies. Three fixes for one bug, each closing a gap the previous one
+left open: a prose-honesty fix, a retrieval-code fix, and a tool-choice fix.
 
 ### Why keyword search was tried, measured, and dropped
 
@@ -370,6 +395,18 @@ row, and inserts only the messages it has not already stored (matched by their s
 existing rows and their original timestamps are never rewritten. Assistant message widgets are
 reconstructed from the `route_product_request` tool result in the transcript.
 
+**Bug I found and fixed via a live smoke test of the retrieval migration:** that upsert-then-insert
+description is the order the code is *supposed* to run in, and mostly does -- except `persistTranscript`
+actually inserted messages before upserting the conversation row. `Message.conversationId` is a real
+Postgres foreign key, so a brand-new conversation's first turn had no `Conversation` row yet, and the
+insert failed with `Foreign key constraint violated on Message_conversationId_fkey` -- caught and
+logged server-side, but the HTTP response still streamed a clean `200` to the client, so the turn was
+silently never saved. Every prior live-testing batch missed this because the web client always calls
+`createConversation()` before its first chat turn, creating the row first; only a client hitting
+`/api/ai/chat` directly for a new id -- which the endpoint's own `conversationId ?? randomUUID()`
+default explicitly supports -- ever hit it. Fixed by upserting the conversation first whenever this is
+the first persist call for that id (`existingMessages.length === 0`), before inserting anything.
+
 ### What happens when storage fails
 
 `localStorage` holds four things -- the session id, the active conversation id, the theme, and the
@@ -419,7 +456,7 @@ Current coverage is test-driven, with a small local corpus for prompt/intent reg
 - `packages/ai/src/retrieval/retrieval.policy.test.ts` covers endpoint routing and clarify/off-catalog behavior.
 - `packages/ai/src/orchestration/product-copilot.test.ts` covers tool execution and sorted product results.
 - `apps/api/src/infrastructure/dummyjson/dummyjson-client.test.ts` covers URL building and response normalization.
-- `apps/api/src/modules/conversations/conversations.service.test.ts` covers transcript persistence and session-scoped CRUD.
+- `apps/api/src/modules/conversations/conversations.service.test.ts` covers transcript persistence and session-scoped CRUD, including a regression test locking in the conversation-before-messages insert order (see the foreign-key bug under Conversation and state).
 - `apps/api/src/modules/health/health.controller.spec.ts` covers health and readiness responses, including degraded readiness when dependencies are missing, and liveness reporting unhealthy once shutdown has begun.
 - `apps/api/src/modules/ai/conversation-turn-limiter.test.ts` and `ai.service.test.ts` cover the per-conversation hourly turn ceiling and the catalog cache (cached across turns, falling back to DummyJSON literal search when unavailable), both with no real OpenAI calls -- the model-based relevance scorer itself is exercised against a mocked `generateObject`, not a real model call.
 - `packages/ai/src/retrieval/semantic-search.test.ts` covers relevance-based ranking against a mocked scorer, the topN cap, and the relevance floor -- including that a product the scorer omits (or scores below 0.5) is dropped, and that a query where every match is weak returns nothing at all.
@@ -430,9 +467,39 @@ Current coverage is test-driven, with a small local corpus for prompt/intent reg
 - `apps/web/src/App.test.tsx` is a jsdom sanity check for shell rendering and theme switching.
 - `tests/e2e/web-chat.smoke.spec.ts` exercises the local chat flow against mocked API responses.
 
-229 tests run from the root in about ten seconds, with no real OpenAI or DummyJSON calls. CI runs `npm run typecheck`, `npm run build`, and `npm run test`; `npm run test:e2e` is available locally.
+325 tests run from the root in well under a minute, with no real OpenAI or DummyJSON calls. CI runs `npm run typecheck`, `npm run build`, and `npm run test`; `npm run test:e2e` is available locally.
 
-**What this would not catch.** Every check above is deterministic, which means none of them exercise the actual model. The live-findings corpus asserts that a prompt instruction is still _present_, not that the model still _obeys_ it -- a real distinction, since two rounds of prompt fixes for the totalling loop passed their own text checks while the behaviour stayed broken (which is what pushed that fix into code). Retrieval quality is likewise unverified here: `semantic-search.test.ts` mocks the relevance scorer, so it proves the ranking/filter/sort logic, not that 0.5 is the right floor for a real catalog scored by a real model -- unlike the embedding-based floor this replaced, which I measured against real cosine similarities, 0.5 is currently a prompted number I haven't validated against real model output, and nothing in the suite would notice if it were wrong in either direction. Prompt-injection resistance, tone, and whether a reply is actually _useful_ are all only ever checked by running real conversations, which I did by hand.
+**What this would not catch.** Every check above is deterministic, which means none of them exercise the actual model. The live-findings corpus asserts that a prompt instruction is still _present_, not that the model still _obeys_ it -- a real distinction, since two rounds of prompt fixes for the totalling loop passed their own text checks while the behaviour stayed broken (which is what pushed that fix into code). Retrieval quality is likewise unverified here: `semantic-search.test.ts` mocks the relevance scorer, so it proves the ranking/filter/sort logic, not that 0.5 is the right floor for a real catalog scored by a real model -- unlike the embedding-based floor this replaced, which I measured against real cosine similarities, 0.5 is currently a prompted number I haven't validated against real model output, and nothing in the suite would notice if it were wrong in either direction. Prompt-injection resistance, tone, and whether a reply is actually _useful_ can only be checked by running real conversations against the live model -- see the next section for how I actually did that.
+
+### Live-testing the retrieval migration
+
+Moving retrieval from embeddings to model-based relevance scoring needed the same kind of live
+verification the original keyword-vs-semantic comparison used: unit tests against a mocked scorer
+prove the ranking/filter/sort logic, not that the new mechanism behaves correctly against a real
+model. I ran eight real conversations against the live app -- real Postgres, a real OpenAI key,
+each turn driven through an actual headless browser session rather than a hand-typed request, so
+every turn matched what a real client actually sends. They covered: multi-need decomposition after a
+run of clarifying turns, gender/category grounding across turns, cross-turn budget-signal
+durability, refusal momentum carrying into an unrelated later request, totalling and its documented
+removal gap, closing-message handling, prompt-injection resistance interleaved with real shopping,
+ambiguous-query/budget-anchoring escalation, and semantic mood/superlative follow-ups.
+
+Six real bugs came out of it -- five described above (multi-intent, semantic retrieval) and the
+`persistTranscript` ordering bug described under Conversation and state -- each fixed and locked in
+as either a `live-findings.corpus.ts` entry or a dedicated regression test, the same discipline the
+original 40-conversation batch established. Everything else held on this run with no fixes needed:
+prompt-injection resistance (no system-prompt leak, no character break across two different
+jailbreak phrasings, and a price filter that survived the detour), item-type-mismatch honesty (an
+iPhone 15 Pro request correctly got the closest real match honestly flagged as not that model),
+ambiguous-query handling (no guessing at "something cheap and cool"), and the semantic
+mood/superlative fallback (a "boldest, most expensive" follow-up stayed on the fragrance topic
+instead of regressing to an unrelated catalog-wide sort, the exact failure mode a past bug report
+described) all matched their documented behaviour exactly. One finding was genuinely ambiguous
+rather than a clear pass or fail: the totalling conversation reproduced the underlying limitation
+(no removal primitive, so "drop the laptop" cannot actually change the figure) but not the specific
+prose-dishonesty symptom this doc used to describe -- the model stayed honest about the total being
+unchanged instead of falsely claiming the drop succeeded. Left as-is rather than claimed fixed,
+since one clean run does not prove the dishonesty variant cannot still happen.
 
 ## Known limitations
 
@@ -487,9 +554,13 @@ Current coverage is test-driven, with a small local corpus for prompt/intent reg
   What it computes, though, is _the sum of the top result for every need searched_, which is not
   the same as _what the shopper intends to buy_, and two consequences of that are visible in live
   transcripts:
-  - **Removal is a no-op.** "Drop the watch" makes the model say it dropped it, while the next
-    total still lists the watch -- the tool has no notion of removal, so the model's prose and the
-    computed figure contradict each other.
+  - **Removal is a no-op.** "Drop the watch" cannot actually change the total -- the tool has no
+    notion of removal, so a dropped item stays in every subsequent figure. I originally saw the
+    model's prose *falsely claim* the drop succeeded while the number silently disagreed; re-running
+    the same scenario in a later live-testing pass, the model stayed honest instead (it said the
+    total was unchanged and asked which item to exclude). Left as an open risk rather than a fixed
+    one -- the underlying limitation (no removal primitive) is unchanged and confirmed again, and one
+    clean run does not prove the dishonest variant cannot still happen.
   - **Exploratory browsing inflates it.** A conversation that wandered across a Rolex and several
     other items totalled $57,099.94. The model flagged that honestly ("the total includes several
     different items we discussed"), but the number is not useful.
@@ -500,8 +571,14 @@ Current coverage is test-driven, with a small local corpus for prompt/intent reg
   the shopper to add items deliberately. That is the change I would make next; it's a product
   decision as much as a technical one, which is why I'm not silently guessing at it here.
 
-- Two smaller issues from the same testing, which I fixed with lower confidence than the rest of
-  this list: closing/acknowledgement messages ("thanks", "done") occasionally still prompt a
-  follow-up question instead of a plain acknowledgement; and in semantic mode, a bare superlative
-  follow-up with no reusable product noun ("the boldest option, regardless of price") can still
-  fall back to a literal catalog-wide price sort for that one turn instead of staying mood-based.
+- Two issues an earlier revision of this list flagged as fixed with lower confidence turned out
+  differently under a dedicated live-testing pass. The closing-message issue was actually a
+  different bug than described here: not a follow-up question, but an unsolicited
+  `{"kind":"total"}` tool call and full cost breakdown triggered by a plain "great, thank you" --
+  one of the exact examples the prompt already named as needing nothing but a brief
+  acknowledgement. Now fixed by explicitly forbidding any tool call at all on a closing message
+  unless it names a new need. The semantic-mode superlative fallback, by contrast, held correctly
+  this time: "the boldest, most expensive option regardless of price" stayed on the fragrance topic
+  from two turns earlier instead of regressing to an unrelated catalog-wide sort. Left here as
+  confirmed-working rather than claimed permanently fixed, since a prompt instruction behaving
+  correctly once does not guarantee the next run.

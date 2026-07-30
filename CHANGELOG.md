@@ -3,6 +3,22 @@
 A flat log of notable changes, newest first. No version headers or tags: that convention was tried,
 went unfollowed for fifteen commits, and was dropped deliberately rather than half-kept.
 
+- Fixed a closing/acknowledgement message ("great, thank you") triggering an unsolicited `total`
+  tool call and cost breakdown instead of a plain acknowledgement -- found live-testing.
+- Fixed a run of off-catalog/declined turns carrying refusal momentum into a later, unrelated,
+  ordinary multi-item request instead of decomposing it normally.
+- Fixed an established cross-turn interpretation (a high-budget signal) getting silently discarded
+  by the next unrelated fact instead of combining with it.
+- Fixed a clarify loop that kept re-asking even after a message finally named concrete product
+  nouns, and a stated-gender preference never reaching category selection -- both closed with a
+  prompt fix, a retrieval-code fix (exact category filtering for grounded slugs), and a tool-choice
+  fix (prefer "category" over "search" when a slug clearly applies).
+- Fixed a foreign-key violation that silently dropped a brand-new conversation's first turn
+  whenever a client called `/api/ai/chat` before `createConversation()` -- the web client's own
+  flow always calls it first, which is why this stayed hidden until a direct API smoke test.
+- Replaced embedding-based semantic retrieval (`text-embedding-3-small` + cosine similarity) with
+  relevance scoring by the same chat model already configured for the conversation -- the
+  assignment's allowed-model list has no embedding model in it.
 - Desktop is a fixed-viewport shell — all three columns fill the height and scroll their own
   overflow, so the composer and conversation list stay put no matter how long the transcript gets.
   Mobile keeps ordinary page scrolling.
