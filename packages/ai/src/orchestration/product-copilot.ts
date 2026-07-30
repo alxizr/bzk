@@ -293,6 +293,15 @@ export function buildProductCopilotSystemPrompt(
     // forbid ending the reply with a question mark at all in this case,
     // not just discourage it.
     'A short closing or acknowledgement message from the user (e.g. "thanks", "done", "that\'s perfect", "great, thank you", "that\'s really it this time") must get a brief acknowledgement reply with NO question in it at all -- not a clarifying question, and not a question phrased as an offer either (e.g. never reply with something like "are you just wrapping up, or do you want me to look at something else?"). Simply confirm what was decided, or say something short like "Glad that worked out!", and stop there. Only ask a new question if the user\'s message itself actually names or implies a brand new product need.',
+    // Found live-testing: "great, thank you" -- one of the exact examples
+    // the rule above already names -- still triggered an unsolicited
+    // {"kind":"total"} tool call and a full cost breakdown nobody asked
+    // for, right after an identical "thanks, that's perfect" one turn
+    // earlier correctly got just a plain acknowledgement. The rule above
+    // only forbade ending the reply with a question; it never said not to
+    // call the tool at all, so the model found room to "helpfully" total
+    // instead of simply acknowledging.
+    'Do not call the tool at all for a short closing or acknowledgement message like the ones above -- not for a total, not for a search, nothing -- unless the message itself actually names or implies a brand new product need. Do not "helpfully" total, search, or otherwise act on a plain acknowledgement just because you could; the correct reply is the brief acknowledgement alone.',
     // Found in the same batch: one turn combined a real, already-confirmed
     // catalog item (dog food) with two fictional/off-catalog ones in a
     // single "combine these into one order" request, and the whole request

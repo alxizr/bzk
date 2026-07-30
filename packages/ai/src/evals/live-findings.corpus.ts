@@ -210,4 +210,16 @@ export const liveFindings: LiveFinding[] = [
       'Only drop a previously combined interpretation when the user actually contradicts or retracts it',
     ],
   },
+  {
+    id: 'closing-message-triggers-unsolicited-tool-call',
+    dateFound: '2026-07-30',
+    foundVia:
+      'sunglasses -> "thanks, that\'s perfect" (correct plain acknowledgement) -> new laptop request -> "great, thank you"',
+    problem:
+      '"great, thank you" is one of the exact literal examples the closing-message rule already names as needing nothing but a brief acknowledgement -- yet the model called {"kind":"total"} unprompted and returned a full cost breakdown nobody asked for, right after an identical-pattern message one turn earlier correctly got just "Glad that worked out!". The existing rule only forbade ending the reply with a question; it said nothing about not calling the tool at all.',
+    requiredPromptSnippets: [
+      'Do not call the tool at all for a short closing or acknowledgement message',
+      'Do not "helpfully" total, search, or otherwise act on a plain acknowledgement just because you could',
+    ],
+  },
 ];
