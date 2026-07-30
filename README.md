@@ -274,12 +274,62 @@ catalog carrying no such item. What embedding search genuinely buys over substri
 paraphrase: "fragrance for a woman" and "footwear for running" both find the right products, and
 neither phrase appears literally in any title or description.
 
-An earlier build shipped a composer toggle to switch between this and DummyJSON's own literal
-search, so the two could be compared side by side. Keyword mode was removed before submission:
-across a 20-conversation run in both modes it was a wash on anything with a real category name, and
-it is the mode that cannot serve paraphrases at all. DummyJSON's search remains the fallback when
-the embedding cache cannot be built (no API key, or the embedding call fails), so the app degrades
-rather than failing the turn.
+### Why keyword search was tried, measured, and dropped
+
+This project started on DummyJSON's own `/products/search`, which is the obvious reading of the
+brief: the catalog ships a search endpoint, so use it. That version worked, and it is worth being
+specific about what made it stop being good enough.
+
+DummyJSON's search is a plain substring match over title and description, with no word boundaries.
+Asking "do you have hats?" returned eleven products — a HomePod, a Dodge Hornet, a body wash, a
+Rolex — because `hat` is a substring of "t**hat**", and those descriptions all contain phrases like
+"a plant _that_ brings". A "belt" search returned a product titled "Brown Leather Belt Watch",
+which is a watch. The results were not wrong by the endpoint's own rules; the rules were simply not
+about meaning.
+
+Rather than guess which approach was better, both were built and kept behind a composer toggle so
+they could be compared on identical input. Twenty conversation scripts were run through each mode
+against the live app — forty runs, roughly nine hundred messages, all persisted to Postgres and read
+back. What that produced:
+
+- **Semantic clearly won on paraphrase.** "fragrance for a woman" (top match 0.509) and "footwear
+  for running" (0.426) both find the right products. Neither phrase appears literally in any title
+  or description, so substring search returns nothing at all for them.
+- **Keyword won on category-name requests.** Asked for the "electronics" category — not a real
+  DummyJSON slug — keyword mode substituted the closest real category and gave a useful answer,
+  while semantic mode returned nothing and the model then refused the request as off-catalog. That
+  was a genuine gap in the semantic path, and it was fixed in code rather than argued away: an
+  empty semantic category lookup now falls through to the same retry-as-search recovery keyword
+  mode already had.
+- **A wash almost everywhere else** — precise technical asks, comparison shopping, and even
+  typo-heavy phrasing showed no measurable difference between the two.
+
+Then live use surfaced a bug that changed the picture. The product panel was showing ten results for
+"hats" — an eyeshadow palette, a drinking glass, a motorcycle — while the reply correctly said there
+were no hats in the catalog. The model was behaving well; the similarity floor was set at 0.25, low
+enough that a motorcycle scored 0.250 against "hat" and cleared it. Measuring real cosine
+similarities against this catalog showed the two populations separate cleanly: genuine matches score
+0.40 and above, things the catalog cannot serve top out at 0.34. Raising the floor to 0.35 fixed it,
+and the panel now agrees with the prose.
+
+That bug also exposed a mistake in how the comparison had been verified. The forty-run analysis read
+the assistant's _replies_ and never the stored widget payloads, so it recorded semantic mode's
+honest hedging ("these aren't really hats") as a strength while the panel beside it was quietly
+rendering noise the whole time. The right artifact was the persisted widget JSON, not the prose. It
+is the same lesson as the totalling fix, in a different costume: verify the thing the user actually
+sees.
+
+**The decision.** Keyword mode was removed — not because semantic is universally better, since the
+comparison showed it is not, but because by that point the only advantage keyword still held
+(category fallback) had been ported into the semantic path in code, while its structural weaknesses
+remained unfixable: no paraphrase support, and substring matching that cannot tell `hat` from
+`that`. Keeping a second user-facing mode with no remaining edge would have been surface area to
+defend rather than a feature.
+
+DummyJSON's search is still in the codebase, just not as a choice the user makes. It serves catalog
+sorts and single-item id lookups (neither has text to rank), the empty-category retry above, and the
+fallback when the embedding cache cannot be built at all — no API key, or a failed embedding call —
+so the app degrades to weaker retrieval instead of failing the turn.
 
 ## Conversation and state
 
