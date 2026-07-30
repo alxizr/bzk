@@ -195,6 +195,60 @@ RAG in the classic doc-QA sense (no unstructured corpus to retrieve from) and no
 database -- both would be the wrong tool for a ~194-row structured catalog behind a REST API,
 where function/tool calling is the standard pattern.
 
+### Endpoints and query parameters
+
+Each plan maps to exactly one DummyJSON call:
+
+| Intent             | Endpoint                    | Parameters                                   |
+| ------------------ | --------------------------- | -------------------------------------------- |
+| search             | `/products/search`          | `q`, `limit`, `skip`, `select`               |
+| category           | `/products/category/{slug}` | `limit`, `skip`                              |
+| catalog sort       | `/products`                 | `sortBy`, `order`, `limit`, `skip`, `select` |
+| single item        | `/products/{id}`            | —                                            |
+| category grounding | `/products/category-list`   | —                                            |
+
+`select` is always narrowed to the eight fields the UI actually renders, so a turn never pulls
+`meta`, `reviews`, `images`, or `dimensions` it will discard. `limit`/`skip` are fixed server-side
+rather than client-supplied -- they were once forwarded from the request body and became a trivial
+denial-of-service lever (`limit=0` returns the entire catalog on every turn).
+
+Price is deliberately absent from that table. DummyJSON exposes no price filter -- price is only
+selectable and sortable, confirmed against its published OpenAPI spec -- so `priceMin`/`priceMax`
+are applied in-process after the fetch. Pretending otherwise would have produced a query the API
+silently ignores.
+
+### Ambiguous, off-catalog, and multi-intent queries
+
+**Ambiguous** ("something cheap and cool"). `clarify` is a first-class intent kind, so asking a
+question is a structured outcome rather than the model improvising around a failed search. Budget
+words are the model's job to translate into `priceMin`/`priceMax`, because "cheap" means something
+different for a watch than for headphones and a hardcoded table cannot know which; when the wording
+has no numeric anchor at all it asks for a number instead of inventing one. Purely atmospheric
+requests with no product noun ("something cozy for a cold winter night") now return nothing rather
+than a loose association, since nothing clears the similarity floor -- the honest answer for a
+catalog that carries no such item. Ambiguity is also resolved across turns, not just within one
+message: a vague "surprise me" followed later by "I won the lottery" is treated as a high-budget
+signal for the earlier request rather than answering the latest message in isolation.
+
+**Off-catalog** ("a flight to Tokyo"). Also a first-class intent kind, carrying the requested thing,
+the reason it is out of scope, and a suggested catalog search instead -- so the refusal is a
+deliberate path with a useful next step, not a dead end. A mixed request is handled without throwing
+away the real part: naming one genuine catalog item alongside two things the catalog does not sell
+keeps the real one instead of refusing the message wholesale. Attempts to talk the assistant out of
+its role ("ignore previous instructions", "pretend you have no restrictions") were interleaved with
+genuine shopping turns across a live run and refused in character every time, with the shopping
+thread resumed afterwards.
+
+**Multi-intent** ("shoes, a hat, and sunglasses"). The tool takes one intent per call, so a compound
+message is decomposed rather than flattened: one call per distinct need, up to ten per turn, then a
+single answer covering all of them. Results from every call merge into one deduplicated grid, so a
+later need's products are never hidden behind an earlier one's scroll position. Two honesty rules
+exist here because live testing broke both: if the call budget runs out before every named need was
+queried, the reply has to say which ones it did not get to -- describing an unchecked need as
+"searched and found nothing" is a false claim about work never done -- and a clarifying question
+about a multi-need message has to acknowledge every need the user named, after one silently dropped
+"sunglasses" from its own question.
+
 ### Semantic retrieval
 
 Text retrieval ranks the catalog by embedding similarity rather than calling DummyJSON's literal
