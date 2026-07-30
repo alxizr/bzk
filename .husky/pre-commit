@@ -1,0 +1,4 @@
+npx lint-staged
+if git diff --cached -U0 | grep -qE '(sk-(svcacct|proj|live)-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})'; then
+  echo 'pre-commit: refusing to commit what looks like a credential'; exit 1
+fi

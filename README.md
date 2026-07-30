@@ -1,0 +1,383 @@
+# BZK Shopping Copilot
+
+BZK is a package-first monorepo for a chat-based shopping assistant. The current implementation is deliberately narrow: DummyJSON is the only catalog source, conversations are persisted in Postgres, and the web client rebuilds state from stored transcripts after each turn.
+
+## What is in this worktree
+
+- `apps/web`: React 19 + Vite chat shell, theme toggle, conversation list, and product widgets.
+- `apps/api`: NestJS API with typed config, Swagger, health/readiness, AI chat, and conversation CRUD.
+- `packages/ai`: intent schemas, deterministic retrieval policy, and OpenAI tool orchestration.
+- `packages/contracts`: shared runtime contracts for conversations, messages, products, health, and readiness.
+- `packages/db`: Prisma schema and client wrapper for Postgres.
+- `packages/ui`: shared button/card/badge/input/textarea/separator primitives.
+- `infra/compose`: local Postgres container.
+- [docs/index.md](docs/index.md): docs barrel — architecture notes, design patterns, and ADRs.
+
+## Setup
+
+### Requirements
+
+- Node 20 or newer.
+- npm 11.x.
+- A Compose-compatible container tool: Podman or Docker Desktop.
+- An OpenAI API key.
+
+### Run these commands in order
+
+```
+npm ci
+npm run db:setup
+cp apps/api/.env.example apps/api/.env.local
+cp apps/web/.env.example apps/web/.env.local
+```
+
+Open `apps/api/.env.local` and replace `OPENAI_API_KEY=sk-your-key-here` with a real key.
+
+```
+npm run dev
+```
+
+Web runs on `http://localhost:3000`; API runs on `http://localhost:3001`. The root `dev`
+script fans out to the workspace `dev` scripts through Turbo.
+
+`npm run db:setup` starts Postgres (via `podman compose` or `docker compose`,
+whichever is available), waits for its healthcheck, then runs `prisma migrate deploy` and
+`prisma generate`. It is safe to run more than once.
+
+### Useful commands
+
+- `npm run dev --workspace @bzk/web` — web only.
+- `npm run dev --workspace @bzk/api` — API only.
+- `npm run typecheck` — run TypeScript checks across the workspace.
+- `npm run build` — build all workspace packages.
+- `npm run test` — run the Vitest suites.
+- `npm run eval --workspace @bzk/ai` — run the tiny Epic 5.4 prompt/intent corpus.
+- `npm run test:e2e` — run the Playwright smoke and API e2e suites.
+- `npm run lint` — run ESLint.
+- `npm run format:check` — verify Prettier formatting.
+
+### Local URLs
+
+- `http://localhost:3000` — web app.
+- `http://localhost:3001/api/docs` — Swagger.
+- `http://localhost:3001/api/health` — health.
+- `http://localhost:3001/api/ready` — readiness.
+
+### Project docs
+
+- `docs/index.md` — docs barrel and navigation hub.
+- `docs/architecture/design-patterns.md` — the normative pattern set (ports & adapters, unit of
+  work, repository, strategy) that source comments cite by section.
+- `docs/adr/` — architecture decision records.
+
+## Architecture
+
+### Frontend
+
+The web app is a single-screen React shell, not a routed app (redesigned 2026-07-26; see
+`docs/design/frontend-redesign-spec.md`). `AppShell` splits the desktop viewport into three
+regions -- a `ConversationRail` (300px), a `ChatRail` (460px), and a `ProductStage` (remaining
+space) -- collapsing to a single stacked column with a `Sheet`-based conversation drawer on
+mobile. On desktop this is a fixed-viewport shell: the page never scrolls, all three columns fill
+the height below the top bar, and each scrolls its own overflow, so the composer and the
+conversation list stay put no matter how long the transcript or product grid gets. Mobile keeps
+ordinary document scrolling instead -- three independently scrolling full-height regions stacked in
+one column is worse on a phone than just scrolling the page. Product results moved out of the chat
+bubble entirely: `ChatRail` only renders message
+text, and the coordinator (`App.tsx`) derives the latest assistant message's widget groups and
+routes them to `ProductStage` separately, so a compound request's results are never hidden behind
+an unrelated chat scroll position. A lightweight `useShortlist()` hook persists a "save for later"
+list (not a cart -- this catalog has no checkout) to its own `localStorage` key, surfaced via a
+`ShortlistDrawer` triggered from the top bar. `StarterPrompts` fills `ProductStage`'s empty state
+with chips built from the real, grounded DummyJSON category list (`GET /api/products/categories`).
+It uses local React state plus `localStorage` for:
+
+- anonymous session IDs,
+- the active conversation ID,
+- theme preference.
+
+`sendChat` posts the full message list to the API. After the response stream finishes, the client reloads the saved conversation from the API and replaces local state with the persisted transcript. The UI renders product cards directly from the stored `product-results` widget payloads.
+
+**Bug found and fixed during live verification of the redesign:** Tailwind v4's automatic content
+scanner walks from `apps/web/src/styles/globals.css`'s own directory and never reached the sibling
+`packages/ui` workspace package (consumed through a symlinked `node_modules` entry, which the
+scanner excludes by default). Any utility class that appeared _only_ inside `@bzk/ui`'s component
+source -- notably `sheet.tsx`'s `fixed inset-y-0 left-0 ...` -- was silently never compiled, so
+every `Sheet`/`Dialog`/`AlertDialog` in the app (the mobile conversations drawer, the shortlist
+drawer, and the rename/archive/delete dialogs) rendered with no positioning CSS at all and sat
+wherever the DOM's normal static flow put it -- effectively invisible. This had been true since
+the project's initial bootstrap; Vitest's jsdom environment doesn't apply real CSS, so no unit
+test could have caught it, only a real browser render could. Fixed with an explicit
+`@source "../../../../packages/ui/src";` directive in `globals.css`. `tailwindcss-animate` (the
+plugin the shadcn-derived `Sheet`/`Dialog` components' `animate-in`/`slide-in-from-*` classes
+assume) is still not installed, so overlays now appear/disappear instantly rather than sliding --
+a cosmetic gap, not a functional one, and not fixed here to avoid adding a second dependency
+beyond this plan's justified `helmet` addition.
+
+### API
+
+NestJS owns HTTP, config, Swagger, and persistence wiring.
+
+- `AppConfigModule` loads `.env.local` first, then `.env`, and normalizes env into a typed config object.
+- The API uses the global `/api` prefix.
+- `HealthModule` serves `/api/health` (liveness -- cheap, no I/O, but reports unhealthy once this process has begun graceful shutdown) and `/api/ready` (readiness -- real dependency probing).
+- `ConversationsModule` creates the Prisma client from `DATABASE_URL` and persists conversation and message rows -- Postgres is the sole source of truth (a Redis snapshot cache was removed 2026-07-26: after making Postgres authoritative for the conversation list, the cache had zero remaining read consumers, so it was deleted rather than kept as write-only dead infrastructure).
+- `AiModule` creates the OpenAI client from `OPENAI_API_KEY` and streams the chat response, capped at 30 turns per conversation per hour (`ConversationTurnLimiter`) so a stuck retry loop cannot drain the metered OpenAI budget.
+- `ObservabilityModule` wires structured pino logging from `LOG_LEVEL`; `ProductsModule` serves `GET /api/products/categories`, the grounded category list used by both prompt construction and the web client's `StarterPrompts`.
+
+### Data model
+
+Postgres stores two tables:
+
+- `Conversation`: one row per thread, scoped by `sessionId`.
+- `Message`: one row per persisted chat message, plus an optional JSON widget payload.
+
+Persistence is append-only: each turn inserts only the messages not already stored (matched by their stable id), so existing rows and their original timestamps are never rewritten. Titles are derived from the first user message; summaries are derived from the first user question plus the latest assistant reply, stored on the conversation row.
+
+The health and readiness endpoints now emit structured logs through the Nest logger, and readiness can degrade when configured dependencies are missing.
+
+`/health` and `/ready` answer different questions. `/health` is a liveness probe: no I/O, and its only failure mode is this process's own shutdown state -- once `enableShutdownHooks()` delivers a SIGTERM/SIGINT, `/health` immediately starts returning `503` (via the same `AllExceptionsFilter` shape as any other error) instead of `200 {status: 'ok'}`. `/ready` is a readiness probe: it actually queries Postgres and reports `degraded` when a configured dependency is unreachable, but it never reflects this process's own shutdown state. An orchestrator should use `/health` to decide whether to kill the process and `/ready` to decide whether to route traffic to it.
+
+### Framework choices
+
+- React 19 + Vite for the browser shell.
+- NestJS for API structure and decorators.
+- Prisma for typed Postgres access.
+- Zod for env, intent, and contract validation.
+- Vercel AI SDK for streaming and tool execution.
+- DummyJSON as the only product catalog source in v1.
+- Tailwind CSS plus local `@bzk/ui` primitives for the shell.
+
+**Alternatives considered and rejected:**
+
+- **LangChain / Mastra**, rejected in favor of the Vercel AI SDK directly. Both are built for
+  orchestrating multi-step chains or multi-agent graphs with their own memory and retriever
+  abstractions. This assignment has exactly one tool (`route_product_request`) behind one
+  system prompt, with retrieval logic that is a small, deterministic switch statement, not a
+  chain of steps that benefits from a graph abstraction. Conversation memory is a Postgres
+  table this app already owns and controls directly -- adopting LangChain/Mastra's own memory
+  layer would mean either fighting it to match that schema or duplicating state in two places.
+  The Vercel AI SDK's `streamText`/`tool()`/`stopWhen` primitives are exactly the surface area
+  this app needs (streaming, one bounded tool loop) with nothing to route around.
+- **assistant-ui / CopilotKit**, rejected in favor of a hand-built chat shell (`apps/web`,
+  `packages/ui`). Both are turnkey chat UI kits, but this assignment's explicit requirement is a
+  custom in-chat product widget (image, price, category, a retrieval-method badge, client-side
+  sort/filter controls) -- not a generic message bubble. Fitting that into a pre-built library
+  means learning and working within its rendering/extension API for a widget that's fully custom
+  either way; building the chat shell directly meant no time spent adapting someone else's
+  component model, at the cost of writing streaming/markdown rendering by hand instead of getting
+  it for free. Both `@assistant-ui/*` and the TanStack packages were installed early to keep the
+  option open, then found genuinely unused once the custom-widget requirement made the tradeoff
+  clear, and were removed rather than left as dead weight.
+- **RAG (a vector database over an unstructured corpus)**, rejected in favor of structured
+  tool/function calling -- covered in the Retrieval strategy section below, since it is a
+  retrieval-technique decision, not a framework one.
+
+## Retrieval strategy
+
+Retrieval is deterministic by design.
+
+1. The model emits a constrained `ProductIntent`.
+2. `packages/ai` converts that intent into a retrieval plan.
+3. The plan maps to one of the DummyJSON endpoints:
+   - search
+   - category
+   - catalog sort
+   - single item
+   - clarify
+   - off-catalog
+4. Search and category requests only ask for a narrow field set:
+   `id`, `title`, `description`, `category`, `price`, `thumbnail`, `brand`, `rating`.
+5. Search and category sorts can apply a post-sort step when the caller provides prior context.
+
+The OpenAI tool loop is bounded to 11 steps (10 tool calls plus one final answer). There is no
+RAG in the classic doc-QA sense (no unstructured corpus to retrieve from) and no vector
+database -- both would be the wrong tool for a ~194-row structured catalog behind a REST API,
+where function/tool calling is the standard pattern.
+
+### Semantic retrieval
+
+Text retrieval ranks the catalog by embedding similarity rather than calling DummyJSON's literal
+search/category endpoints. The whole catalog is embedded once (`text-embedding-3-small`, cached
+with a 30-minute TTL in `AiService`) and each query is ranked against it by cosine similarity. At
+this catalog size (~194 products) that ranking is a plain in-memory loop over precomputed vectors
+-- no vector database needed, and the one-time embedding cost is a fraction of a cent. It applies
+to `search`/`category` operations only; catalog sorts and single-item id lookups have no text to
+rank against and go straight to DummyJSON.
+
+A match must clear a cosine-similarity floor of 0.35 or it is dropped, and when nothing clears it
+the turn returns no products at all. That floor is measured rather than guessed -- against this
+catalog, genuine matches score 0.40 and above ("sunglasses" 0.642, "fragrance for a woman" 0.509,
+"laptop" 0.437), while queries the catalog cannot serve top out below it ("pants" 0.340, "hat"
+0.250). It was raised from 0.25 after a live bug report: asked for "hats", ranking returned ten
+items including an eyeshadow palette and a motorcycle; the model correctly disowned them in prose
+and the product panel rendered all ten anyway, so the reply said "no hats" beside ten confident
+product cards.
+
+The tradeoff is deliberate. Very vague mood queries ("something cozy for a cold winter night", top
+match 0.323) now return nothing rather than a loose association, which is the honest answer for a
+catalog carrying no such item. What embedding search genuinely buys over substring matching is
+paraphrase: "fragrance for a woman" and "footwear for running" both find the right products, and
+neither phrase appears literally in any title or description.
+
+An earlier build shipped a composer toggle to switch between this and DummyJSON's own literal
+search, so the two could be compared side by side. Keyword mode was removed before submission:
+across a 20-conversation run in both modes it was a wash on anything with a real category name, and
+it is the mode that cannot serve paraphrases at all. DummyJSON's search remains the fallback when
+the embedding cache cannot be built (no API key, or the embedding call fails), so the app degrades
+rather than failing the turn.
+
+## Conversation and state
+
+The app treats identity as anonymous session state, not auth.
+
+- The browser stores a session ID in `localStorage`.
+- The current conversation ID is also stored in `localStorage` so refresh recovery works.
+- The UI sends `x-session-id` with every conversation and chat request.
+- The API scopes all conversation CRUD by `sessionId`.
+
+This is a deliberate, accepted gap, not an oversight: a client-generated `x-session-id` is
+trusted verbatim, with no server-side proof of ownership. See
+[ADR 0005](docs/adr/0005-anonymous-sessions.md) for the threat, why it is acceptable for this
+demo's scope, and what would change in production.
+
+Persistence is append-only: the client sends the whole transcript, the API upserts the conversation
+row, and inserts only the messages it has not already stored (matched by their stable id), so
+existing rows and their original timestamps are never rewritten. Assistant message widgets are
+reconstructed from the `route_product_request` tool result in the transcript.
+
+### What happens when storage fails
+
+`localStorage` holds four things -- the session id, the active conversation id, the theme, and the
+shortlist -- and all four go through one wrapper, `apps/web/src/lib/storage.ts`, rather than raw
+`window.localStorage`. Postgres remains the source of truth for conversations themselves; the
+browser only stores what's needed to find them again.
+
+- **Storage is full** (`QuotaExceededError` on write) **or unavailable entirely** (Safari private
+  mode denies access, so even reads throw). Both used to crash the app on boot, since the session
+  id is read during React state initialization -- a throw there took down the whole shell rather
+  than degrading one feature. The wrapper now catches both and holds any rejected write in an
+  in-process fallback for the lifetime of the page. That fallback exists for correctness, not just
+  politeness: `getOrCreateSessionId()` runs twice per page load, so a write that silently did
+  nothing would mint a _second_ session id on the next call and file the turn under a session the
+  conversation list cannot see. Everything keeps working; it just does not survive a reload.
+- **A stored value is corrupted.** The wrapper deliberately does not validate shape -- each caller
+  does, because each caller is the only layer that knows what it stored. A bad theme is rejected by
+  an `isTheme()` guard and falls back to the default; a bad shortlist fails `JSON.parse` and falls
+  back to an empty list; a stale or garbage conversation id is checked against the list the API
+  actually returned and falls back to the most recent conversation, or a clean slate. A corrupted
+  _session_ id is simply used as-is, which scopes the client to a session that has no conversations
+  — visibly empty, not broken.
+- **The user clears storage mid-conversation.** This is the honest weak spot, and it is a
+  consequence of the anonymous-session design rather than a bug. The session id is the only link
+  between a browser and its conversations, and the API scopes all conversation CRUD by `sessionId`.
+  Clearing site data means the next load generates a fresh id, so every prior conversation becomes
+  permanently unreachable: the rows are still in Postgres, fully intact, but nothing can address
+  them again — there is no login, no recovery code, and no export. A durably-written value is _not_
+  resurrected from the in-process fallback either, which is deliberate: reviving something the user
+  explicitly deleted would be the wrong call. Closing this properly means real identity (accounts,
+  or a signed session cookie the server issues), which is what I would add with more time; a
+  half-measure like surfacing the raw session id for the user to copy down would technically work
+  but is a worse product than admitting the limitation.
+
+These three cases are covered by tests in `apps/web/src/lib/storage.test.ts`, including a
+`QuotaExceededError` write, a fully-denied store, a corrupted value, and a key cleared underneath a
+running page.
+
+## Evaluation coverage
+
+Current coverage is test-driven, with a small local corpus for prompt/intent regressions rather than benchmark-style evals.
+
+- `packages/contracts/src/contracts.types.test.ts` keeps runtime contracts aligned with the API surface.
+- `packages/ai/src/intents/intent.schema.test.ts` covers intent parsing.
+- `packages/ai/src/evals/epic-5-4.test.ts` exercises the local prompt snapshot and intent-plan corpus.
+- `packages/ai/src/retrieval/retrieval.policy.test.ts` covers endpoint routing and clarify/off-catalog behavior.
+- `packages/ai/src/orchestration/product-copilot.test.ts` covers tool execution and sorted product results.
+- `apps/api/src/infrastructure/dummyjson/dummyjson-client.test.ts` covers URL building and response normalization.
+- `apps/api/src/modules/conversations/conversations.service.test.ts` covers transcript persistence and session-scoped CRUD.
+- `apps/api/src/modules/health/health.controller.spec.ts` covers health and readiness responses, including degraded readiness when dependencies are missing, and liveness reporting unhealthy once shutdown has begun.
+- `apps/api/src/modules/ai/conversation-turn-limiter.test.ts` and `ai.service.test.ts` cover the per-conversation hourly turn ceiling and the catalog-embedding cache (cached across turns, falling back to DummyJSON literal search when unavailable), both with no real OpenAI calls.
+- `packages/ai/src/retrieval/semantic-search.test.ts` covers cosine-similarity ranking, the topN cap, and the similarity floor -- including that a match in the 0.25-0.34 band (which used to pass) is now dropped, and that a query where every match is weak returns nothing at all.
+- `packages/ai/src/evals/live-findings.test.ts` checks every entry in `live-findings.corpus.ts` -- a ledger of bugs found by actually using the app -- against the live system prompt, so a future prompt edit cannot silently drop a fix that was already paid for once.
+- `packages/ai/src/orchestration/compute-total.test.ts` covers deterministic totalling: top-ranked pick per need, a later search superseding an earlier one, one product never billed twice across two need labels, unpriced needs reported rather than dropped, and the sum rounded once so float artifacts never reach a reply.
+- `apps/web/src/lib/storage.test.ts` covers the three storage-failure cases the assignment asks about: a `QuotaExceededError` write, a fully denied store, and a key cleared underneath a running page.
+- `apps/api/test/app.e2e-spec.ts` covers conversation CRUD and session isolation through the Nest HTTP stack.
+- `apps/web/src/App.test.tsx` is a jsdom sanity check for shell rendering and theme switching.
+- `tests/e2e/web-chat.smoke.spec.ts` exercises the local chat flow against mocked API responses.
+
+229 tests run from the root in about ten seconds, with no real OpenAI or DummyJSON calls. CI runs `npm run typecheck`, `npm run build`, and `npm run test`; `npm run test:e2e` is available locally.
+
+**What this would not catch.** Every check above is deterministic, which means none of them exercise the actual model. The live-findings corpus asserts that a prompt instruction is still _present_, not that the model still _obeys_ it -- a real distinction, since two rounds of prompt fixes for the totalling loop passed their own text checks while the behaviour stayed broken (which is what pushed that fix into code). Retrieval quality is likewise unverified here: `semantic-search.test.ts` uses hand-written vectors, so it proves the ranking maths and the floor, not that 0.35 is the right floor for a real catalog -- that number came from measuring real embeddings by hand, and nothing in the suite would notice if it drifted. Prompt-injection resistance, tone, and whether a reply is actually _useful_ are all only ever checked by running real conversations, which was done by hand.
+
+## Known limitations
+
+- `DATABASE_URL` is required for the API to start because the conversations module creates Prisma at startup.
+- `OPENAI_API_KEY` is required for `/api/ai/chat`; without it, the chat route returns a service-unavailable error.
+- `VITE_API_BASE_URL` must include `/api`; the web client concatenates paths directly.
+- Readiness live-probes the database (a real query with a timeout); `openai` is reported as
+  configured-only and deliberately never live-probed, so a readiness check never spends a real
+  token against the quota-limited assignment key.
+- Sentry and Langfuse are not wired into runtime behavior yet.
+- The browser client renders the assistant's reply incrementally as it streams in, including a
+  distinct "searching the catalog" state while the product-lookup tool call is in flight.
+- `/api/ai/chat` is capped at 30 turns per conversation per hour, on top of the existing 20
+  requests/minute per-session throttle -- a stuck retry loop targeting one conversation gets a
+  clear `429` refusal instead of repeatedly re-spending this assignment's metered OpenAI budget.
+  The cap is in-memory per process, like the category-slug cache.
+- Retrieval context for follow-up sorts ("now cheapest first") is derived automatically
+  server-side from the conversation's own persisted transcript, not sent by the client. The
+  category half of that context is a best-effort heuristic (set only when every product in the
+  most recent widget shares one category), since the stored widget doesn't record whether a
+  turn was a category lookup or a free-text search.
+- A single tool call in one turn only produces one widget group's worth of results; a compound
+  request naming several distinct needs (e.g. "shoes and a hat") queries one need per tool call,
+  up to 10 per turn, then combines every group's products into a single deduplicated grid in
+  `ProductStage` (with client-side sort and category filtering) rather than keeping them in
+  separate labeled sections. A need beyond the 10-call budget is acknowledged in the reply as
+  unchecked, not silently dropped or falsely described as searched-and-empty.
+- The model is given the full conversation history every turn and is instructed to combine
+  signal across messages (e.g. an earlier "surprise me" plus a later "I won the lottery" implying
+  a high budget) rather than answering only the latest message in isolation -- this is a prompt
+  instruction, not a guarantee, since the underlying reasoning is still up to the model.
+- The model is instructed to check that a returned product is genuinely the requested item
+  type (not just a title/description that happens to share a word -- e.g. a "belt" search
+  literally matching a watch described as having a "leather belt" strap) before presenting it as
+  a match, and to say so explicitly when the closest result is not a genuine match. Also a prompt
+  instruction, not a structural guarantee.
+- If a clarifying question lists several options and the user answers with an all-encompassing
+  reply ("all", "everything", "I don't care"), the model is instructed to query every option
+  instead of re-asking the same question -- found live-testing a request that produced a
+  genuinely infinite loop of an identical clarifying question regardless of how the user
+  answered.
+- There is no auth or pagination; summaries are stored and shown in the sidebar, but there is no dedicated summary detail view.
+- `npm run test:e2e` is available for local verification, but CI still only runs typecheck, build, and Vitest.
+- **Totals are computed in code, and the remaining gap is what they mean, not whether they
+  arrive.** Asked to total already-discussed items, the model used to re-ask "which items should I
+  include?" for turns on end and often never produce a figure. Two rounds of prompt wording only
+  partly moved it, so the decision was taken away from the model: `{"kind":"total"}` routes to
+  `computeConversationTotal` (`packages/ai/src/orchestration/compute-total.ts`), which picks the
+  top-ranked product per distinct need from the persisted transcript and does the arithmetic. The
+  loop is gone -- verified across 6 totalling conversations, every one of which now returns a
+  number, including answering "$0, nothing has been shown yet" honestly on an empty conversation.
+
+  What it computes, though, is _the sum of the top result for every need searched_, which is not
+  the same as _what the user intends to buy_, and two consequences of that are visible in live
+  transcripts:
+  - **Removal is a no-op.** "Drop the watch" makes the model say it dropped it, while the next
+    total still lists the watch -- the tool has no notion of removal, so the model's prose and the
+    computed figure contradict each other.
+  - **Exploratory browsing inflates it.** A conversation that wandered across a Rolex and several
+    other items totalled $57,099.94. The model flagged that honestly ("the total includes several
+    different items we discussed"), but the number is not useful.
+
+  The right fix is to scope totals to an explicit basket rather than to search history -- and this
+  app already has the right primitive in `useShortlist()` ("save for later"). Totalling the
+  shortlist would make removal, swaps, and intent all fall out naturally, at the cost of requiring
+  the user to add items deliberately. That is the change I would make next; it is a product
+  decision as much as a technical one, which is why it is not silently guessed at here.
+
+- Two smaller issues from the same testing, fixed with lower confidence than the rest of this
+  list: closing/acknowledgement messages ("thanks", "done") occasionally still prompt a follow-up
+  question instead of a plain acknowledgement; and in semantic mode, a bare superlative follow-up
+  with no reusable product noun ("the boldest option, regardless of price") can still fall back to
+  a literal catalog-wide price sort for that one turn instead of staying mood-based.

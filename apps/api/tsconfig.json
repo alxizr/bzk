@@ -1,0 +1,28 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "composite": true,
+    "outDir": "dist",
+    "rootDir": "../..",
+    "types": ["node"],
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "experimentalDecorators": true,
+    "emitDecoratorMetadata": true,
+    "verbatimModuleSyntax": false
+  },
+  "include": [
+    "src/**/*.ts",
+    "test/**/*.ts",
+    "../../packages/ai/src/**/*.ts",
+    "../../packages/contracts/src/**/*.ts",
+    "../../packages/db/src/**/*.ts",
+    "../../packages/db/prisma/generated/**/*.ts"
+  ],
+  "exclude": [
+    "dist",
+    "node_modules",
+    "../../packages/**/src/**/*.test.ts",
+    "../../packages/**/src/**/*.spec.ts"
+  ]
+}

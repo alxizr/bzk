@@ -1,0 +1,20 @@
+# Normalize line endings to LF in the repository, regardless of the platform a
+# checkout happens on. Without this, a Windows checkout with core.autocrlf=true
+# rewrites every file to CRLF, and Prettier (which defaults to endOfLine: "lf")
+# then reports the entire tree as unformatted -- so `npm run format:check`, a
+# command this project's own README advertises, fails on a clean clone for
+# reasons that have nothing to do with the code.
+* text=auto eol=lf
+
+# Generated, but committed on purpose so `npm ci` is reproducible. Marked so it
+# never shows up in review diffs.
+package-lock.json linguist-generated=true
+
+# Binary assets: never touch the bytes.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.woff binary
+*.woff2 binary

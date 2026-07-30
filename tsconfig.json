@@ -1,0 +1,12 @@
+{
+  "files": [],
+  "references": [
+    { "path": "./apps/api/tsconfig.json" },
+    { "path": "./apps/web/tsconfig.json" },
+    { "path": "./packages/ai/tsconfig.json" },
+    { "path": "./packages/contracts/tsconfig.json" },
+    { "path": "./packages/db/tsconfig.json" },
+    { "path": "./packages/ui/tsconfig.json" }
+  ],
+  "extends": "./tsconfig.base.json"
+}
