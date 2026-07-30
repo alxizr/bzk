@@ -184,7 +184,55 @@ describe('product copilot orchestration', () => {
     });
   });
 
-  it('ranks a category intent semantically using the humanized slug as the query text', async () => {
+  // Bug found live-testing: after "I am a man" earlier in the conversation,
+  // a later "I want a new watch" request correctly chose the real
+  // "mens-watches" slug, yet the widget still contained women's watches --
+  // semantic category ranking scored the humanized category NAME as free
+  // text against the whole catalog, so a women's watch (still semantically
+  // "a watch") could rank highly even though it is the wrong category. Since
+  // categorySlug is grounded against real DummyJSON slugs before the model
+  // can choose it, an exact category filter is both correct and simpler.
+  it('filters to exact category matches directly, with no model call, when the catalog has real members of that category', async () => {
+    const mensWatch = {
+      id: 93,
+      title: 'Brown Leather Belt Watch',
+      description: 'A leather watch.',
+      category: 'mens-watches',
+      price: 89.99,
+      thumbnail: 'watch.png',
+      brand: 'A',
+      rating: 4.2,
+    };
+    const womensWatch = {
+      id: 192,
+      title: 'Rolex Datejust Women',
+      description: "A women's watch.",
+      category: 'womens-watches',
+      price: 10999.99,
+      thumbnail: 'watch2.png',
+      brand: 'Rolex',
+      rating: 2.86,
+    };
+    const scoreRelevance = vi.fn();
+
+    const result = await executeProductIntent({
+      intent: { kind: 'category', category: 'mens-watches' },
+      catalog,
+      semanticSearch: {
+        catalog: [mensWatch, womensWatch],
+        scoreRelevance,
+      },
+    });
+
+    expect(scoreRelevance).not.toHaveBeenCalled();
+    expect(catalog.getProductsByCategory).not.toHaveBeenCalled();
+    expect(result).toMatchObject({
+      kind: 'request',
+      products: [{ id: 93, title: 'Brown Leather Belt Watch' }],
+    });
+  });
+
+  it('ranks the humanized category name as free text when no product carries that exact category (e.g. a guessed slug)', async () => {
     const shirt = {
       id: 2,
       title: 'Blue Shirt',
@@ -198,7 +246,7 @@ describe('product copilot orchestration', () => {
     const scoreRelevance = vi.fn().mockResolvedValue(new Map([[2, 0.9]]));
 
     await executeProductIntent({
-      intent: { kind: 'category', category: 'mens-shirts' },
+      intent: { kind: 'category', category: 'shirts' },
       catalog,
       semanticSearch: {
         catalog: [shirt],
@@ -206,7 +254,7 @@ describe('product copilot orchestration', () => {
       },
     });
 
-    expect(scoreRelevance).toHaveBeenCalledWith('mens shirts', [shirt]);
+    expect(scoreRelevance).toHaveBeenCalledWith('shirts', [shirt]);
     expect(catalog.getProductsByCategory).not.toHaveBeenCalled();
   });
 

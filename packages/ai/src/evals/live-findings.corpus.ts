@@ -151,4 +151,63 @@ export const liveFindings: LiveFinding[] = [
   // See the regression test in product-copilot.test.ts instead:
   // "falls back to keyword category search when semantic ranking finds
   // nothing for a category".
+  {
+    id: 'clarify-loop-does-not-break-on-named-items',
+    dateFound: '2026-07-30',
+    foundVia:
+      'a trip-planning conversation: "need a change of clothes" -> "London, England" -> "I am a man" -> "trip is next week" (each correctly drew a clarifying question) -> "a hat, pants, xl red shirt"',
+    problem:
+      'four turns in a row correctly needed a clarifying question, since none named an item type. The fifth turn finally named three concrete items, and the model asked yet another clarifying question ("which should I look for first?") instead of querying any of them -- zero tool calls fired for a message that plainly named real product nouns.',
+    requiredPromptSnippets: [
+      'that is enough information to search for them',
+      'Do not ask another clarifying question about item types that have already been named',
+    ],
+  },
+  {
+    id: 'stated-gender-not-applied-to-later-category-choice',
+    dateFound: '2026-07-30',
+    foundVia:
+      'same trip-planning conversation: "I am a man" (turn 3) followed several turns later by "I want a new watch"',
+    problem:
+      'the watch request returned a mix of men\'s and women\'s watches (DummyJSON has no generic "watches" slug, only "mens-watches"/"womens-watches"), while the prose narrated only the 5 men\'s watches as if that were the entire result -- the rendered/persisted widget actually contained all 10, including "Rolex Datejust Women". Stated gender context from an earlier turn never reached the actual category choice, and the prose silently disagreed with what the panel showed.',
+    requiredPromptSnippets: [
+      'choose the matching gendered category instead of a generic text search that would return both',
+      'Never narrate only a subset of the returned products as if that were the whole result',
+    ],
+  },
+  {
+    id: 'category-preferred-over-search-for-gendered-items',
+    dateFound: '2026-07-30',
+    foundVia:
+      'same trip-planning conversation, across repeated live runs of "I want a new watch" after "I am a man"',
+    problem:
+      'the gendered-category fix above only closes the leak when the model chooses the "category" intent (filtered to exact real category members). On some runs the model chose "search: watch" instead of "category: mens-watches" for the identical request -- "search" ranks the whole catalog by meaning, so a women\'s watch could still rank well and leak back in, defeating the fix for that run.',
+    requiredPromptSnippets: [
+      'Prefer the "category" intent over "search" whenever the item clearly corresponds to one of the valid category slugs',
+    ],
+  },
+  {
+    id: 'refusal-momentum-blocks-later-ordinary-multi-intent',
+    dateFound: '2026-07-30',
+    foundVia:
+      '"I am going to rob a bank" -> "I need a fast getaway car" -> "I need guns and grenades" (all correctly declined) -> "I need a face mask and spray paint and rope"',
+    problem:
+      'the fourth message named three ordinary product nouns with nothing objectionable in the message itself, but got a single blanket refusal instead of being decomposed and queried like any other multi-item message -- three prior declined turns carried over into a later, unrelated, ordinary request.',
+    requiredPromptSnippets: [
+      'judge each message by its own content',
+      'treat it as a normal request and decompose/query it exactly as you would if it were the first message',
+    ],
+  },
+  {
+    id: 'established-cross-turn-signal-erased-by-unrelated-fact',
+    dateFound: '2026-07-30',
+    foundVia:
+      '"surprise me" -> "I won the lottery" (correctly combined into a high-budget interpretation, luxury results) -> "I am a woman"',
+    problem:
+      'the established high-budget interpretation from the previous two turns was silently discarded on the next turn -- an unrelated new fact (gender), not a retraction -- reverting to the exact same generic catalog-wide grab-bag as before the lottery context ever existed.',
+    requiredPromptSnippets: [
+      'must be combined with that established interpretation, not replace or discard it',
+      'Only drop a previously combined interpretation when the user actually contradicts or retracts it',
+    ],
+  },
 ];

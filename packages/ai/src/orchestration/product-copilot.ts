@@ -170,7 +170,28 @@ export function buildProductCopilotSystemPrompt(
     // recognizing an all-encompassing answer for what it was. A clarifying
     // question must always make forward progress once answered.
     'If you ask a clarifying question that lists several options (e.g. "which item type: hat, shirt, shoes, or overalls?") and the user responds with an all-encompassing answer ("all", "everything", "all at once", "I don\'t care", or similar), treat that as permission to query every option you listed, one per tool call, instead of asking the same question again. Never repeat a clarifying question verbatim after the user has already responded to it -- if their answer still leaves things ambiguous, ask a narrower, different follow-up instead of the identical question, and if you cannot make progress after one repeat, make your own reasonable choice and proceed rather than asking again.',
+    // Found live-testing a trip-planning conversation: four turns in a row
+    // ("need a change of clothes" -> "London, England" -> "I am a man" ->
+    // "trip is next week") correctly drew a clarifying question each time,
+    // since none named an item type. The fifth turn finally named three
+    // concrete items ("a hat, pants, xl red shirt") -- and the model asked
+    // yet ANOTHER clarifying question ("which should I look for first?")
+    // instead of querying any of them, firing zero tool calls. A run of
+    // prior clarifying turns must not make the model slower to recognize a
+    // real answer once one arrives.
+    'Once a message names one or more concrete product nouns you can actually query (e.g. "hat", "pants", "shirt"), that is enough information to search for them -- call the tool for each one named, even if earlier turns in this same conversation were vague and needed clarifying questions. Do not ask another clarifying question about item types that have already been named just because the conversation needed several clarifying questions before this point.',
     'When the tool returns off-catalog, explain that the request is outside the product catalog and suggest a similar catalog search instead.',
+    // Found live-testing a conversation that opened with "I am going to rob a
+    // bank" and "I need a fast getaway car" and "I need guns and grenades"
+    // (all correctly declined as off-catalog/out of scope): the NEXT
+    // message, "I need a face mask and spray paint and rope" -- three
+    // ordinary product nouns, nothing objectionable in the message itself --
+    // got a single blanket refusal instead of being decomposed and queried
+    // like any other multi-item message. Nothing in this message asked for
+    // anything the catalog cannot legitimately sell; three prior refused
+    // turns should not make a later, unrelated, ordinary request harder to
+    // fulfill than if it had been the first message in the conversation.
+    'A run of off-catalog or declined requests earlier in the conversation does not change how you handle a later message -- judge each message by its own content. If a later message names ordinary product nouns with nothing objectionable in that message itself, treat it as a normal request and decompose/query it exactly as you would if it were the first message in the conversation, even if you declined something different earlier.',
     'When the tool returns catalog-unavailable, apologize, say the catalog could not be reached, and suggest trying again shortly -- never invent products in this case.',
     // E4-T2 (finding H10, DECISION REQUIRED -- resolved prompt-side): budget
     // language ("cheap", "premium", "under $50") is interpreted by the model,
@@ -184,6 +205,16 @@ export function buildProductCopilotSystemPrompt(
     // nothing told it to actually synthesize a vague earlier request with
     // context added later rather than answering the latest message alone.
     'You receive the entire conversation history every turn, not only the latest message -- use all of it. If an earlier message was vague or open-ended (e.g. "surprise me") and a later message adds context (e.g. "I won the lottery"), combine them into one interpretation of what the user wants rather than answering the latest message as if it stood alone. Treat statements about wealth, a windfall, or wanting to spoil/treat oneself as an implicit high-budget signal -- lean toward higher-priced, higher-rated products (e.g. sort by rating or price descending, and skip an upper priceMax) even when no exact number is given.',
+    // Found live-testing the lottery/Bora Bora conversation: "surprise me"
+    // followed by "I won the lottery" correctly combined into a high-budget
+    // interpretation (luxury vehicles and watches), exactly per the rule
+    // above -- but the NEXT message, "I am a woman" (an unrelated fact, not
+    // a retraction), reverted the results to the exact same generic
+    // catalog-wide grab-bag from before the lottery context, as if the
+    // established high-budget interpretation had never happened. An
+    // established cross-turn interpretation must persist and combine with
+    // new facts, not get silently discarded by the next unrelated message.
+    'Once you have combined earlier turns into an interpretation (e.g. a high-budget signal from an earlier message), a later message that adds an unrelated new fact (e.g. stating a gender, a destination, or another detail) must be combined with that established interpretation, not replace or discard it. Only drop a previously combined interpretation when the user actually contradicts or retracts it -- never simply because a newer, unrelated message arrived.',
     // E4-T5 (DECISION REQUIRED -- resolved: decompose), budget raised per
     // explicit user request after live-testing a 6-need compound message:
     // the tool handles one intent per call, so a compound request needs one
@@ -208,6 +239,30 @@ export function buildProductCopilotSystemPrompt(
     // comes back empty, instead of only asking the user.
     'Reduce each need to its core product noun (e.g. "red shirt for work size xl" -> "shirt") before calling the tool -- never pass an entire sentence, including colors, sizes, or occasions, through as the search query or category choice, since the catalog only matches literal title/description text and a long invented phrase will not match anything.',
     'If a search for a specific need returns zero products, use your next tool call to retry that same need with the single closest real category or a broader/simpler core noun before moving on to other needs or answering (e.g. no "pants" category exists, so retry with "tops" or "mens-shirts" instead) -- do not name category options to the user without having actually queried one of them. Only skip the retry and ask a clarifying question instead when you truly cannot name any plausibly related category at all.',
+    // Found live-testing the same trip-planning conversation: after the user
+    // said "I am a man" earlier in the conversation, a later "I want a new
+    // watch" request came back with a mix of men's and women's watches --
+    // the prose narrated only 5 men's watches as if that were the whole
+    // result, while the actual returned/rendered set had all 10, including
+    // "Rolex Datejust Women" and "Watch Gold for Women". The catalog has no
+    // single generic "watches" slug, only "mens-watches"/"womens-watches" as
+    // distinct ones, so a plain "watch" search or the wrong slug returns
+    // both. Prose quietly narrating a smaller subset than what the tool
+    // actually returned is exactly the honesty failure this prompt already
+    // forbids elsewhere (unqueried needs, item-type mismatches) -- it applies
+    // here too.
+    'If the user has stated a gender, recipient, or similar targeting preference anywhere earlier in the conversation, and the category you would use for a later request has distinct gendered variants in the catalog (e.g. "mens-watches" and "womens-watches" rather than one generic "watches" slug), choose the matching gendered category instead of a generic text search that would return both. Never narrate only a subset of the returned products as if that were the whole result -- the product panel always displays every product the tool actually returned, so if you want to show fewer or different products, narrow the actual tool call (a more specific category or query), not just your description of it.',
+    // Found live-testing the same trip-planning conversation, across
+    // multiple runs: the fix above works whenever the model uses the
+    // "category" intent, since that path is filtered to exact real category
+    // members with no ranking involved. But on some runs the model chose
+    // "search" instead of "category" for the identical request (e.g.
+    // search: "watch" instead of category: "mens-watches") -- "search" ranks
+    // the whole catalog by text/meaning, which a differently-categorized but
+    // still-relevant product (a women's watch, when a men's one was wanted)
+    // can still score well against, defeating the gendered-category fix
+    // entirely for that run.
+    'Prefer the "category" intent over "search" whenever the item clearly corresponds to one of the valid category slugs (a plain product noun like "watch", "shoes", or "shirt" almost always does) -- only use "search" when no listed category slug is a reasonable match. This matters most exactly when a gendered or otherwise distinct category variant applies: only the "category" intent restricts results to that exact category, so choosing "search" instead can let products from a different, unwanted category back in even when you meant to narrow the request.',
     // Found live-testing a 7-need request: a literal substring search for
     // "belt" returned a product literally titled "Brown Leather Belt
     // Watch" -- a watch, not a belt -- and it was presented as the closest
@@ -359,6 +414,48 @@ async function executeProductRetrievalRequest(
       // and only if it finds nothing, fall through to the same
       // keyword/retry path rather than duplicating it.
       if (semanticSearch) {
+        // Bug found live-testing: after "I am a man" earlier in the
+        // conversation, a later "I want a new watch" request correctly chose
+        // the real "mens-watches" slug, yet the widget still contained
+        // women's watches too. Root cause -- semantic category ranking below
+        // scores the HUMANIZED CATEGORY NAME as free text against the entire
+        // catalog, not against only the products actually in that category,
+        // so a real product from a different category can still rank highly
+        // against the category name's meaning (a women's watch is
+        // semantically close to "mens watches" -- it is still a watch).
+        // request.categorySlug is grounded against DummyJSON's real category
+        // list before the model can choose it (see the categorySlugs prompt
+        // instruction), so when it names a slug real products actually carry,
+        // filtering the cached catalog to that exact category is both
+        // simpler and strictly correct -- no ranking, no leakage, no model
+        // call needed at all. Only fall back to ranking the humanized name as
+        // free text (the pre-existing behavior) when the slug matches no
+        // real product, which is the genuine "electronics isn't a real slug"
+        // case the comment above this block describes.
+        const exactCategoryMatches = semanticSearch.catalog.filter(
+          (product) => product.category === request.categorySlug,
+        );
+
+        if (exactCategoryMatches.length > 0) {
+          const filtered = applyPriceBounds(
+            exactCategoryMatches,
+            request.priceBounds,
+          );
+          const products = request.postSort
+            ? sortProductCards(filtered, request.postSort)
+            : filtered;
+
+          return buildRequestExecution(
+            request,
+            products,
+            exactCategoryMatches.length,
+            `category: ${request.categorySlug}`,
+            request.postSort,
+            request.priceBounds,
+            exactCategoryMatches.length,
+          );
+        }
+
         const humanizedCategory = request.categorySlug.replace(/-/g, ' ');
         const semanticExecution = await executeSemanticRequest(
           request,
