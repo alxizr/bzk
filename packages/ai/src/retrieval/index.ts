@@ -4,12 +4,8 @@ export {
   DEFAULT_DUMMYJSON_SKIP,
   resolveProductRetrievalPlan,
 } from './retrieval.policy.js';
-export {
-  buildProductEmbeddingText,
-  rankBySemanticSimilarity,
-} from './semantic-search.js';
+export { rankBySemanticSimilarity } from './semantic-search.js';
 export type {
-  CatalogEmbeddingEntry,
   SemanticMatch,
   SemanticSearchDependencies,
 } from './semantic-search.js';

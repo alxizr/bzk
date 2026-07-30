@@ -1,28 +1,24 @@
-import { cosineSimilarity } from 'ai';
-
 import type { ProductCard } from '@bzk/contracts';
 
 /**
- * One catalog product plus its precomputed embedding (over
- * `${title} ${description} ${category}` -- deliberately never price; an
- * embedding represents meaning, not a numeric quantity, so price stays a
- * post-retrieval numeric filter, exactly like it already is for keyword
- * search's priceMin/priceMax).
- */
-export interface CatalogEmbeddingEntry {
-  product: ProductCard;
-  embedding: number[];
-}
-
-/**
  * Everything semantic retrieval needs, supplied by the caller (apps/api's
- * AiService owns the actual OpenAI embedding model and the catalog cache --
- * this package stays provider-agnostic, the same way `model` is injected
- * into `createProductCopilotStream` rather than constructed here).
+ * AiService owns the actual OpenAI chat model call -- this package stays
+ * provider-agnostic, the same way `model` is injected into
+ * `createProductCopilotStream` rather than constructed here).
+ *
+ * There is deliberately no embedding model anywhere in this dependency shape.
+ * The assignment's allowed-model list (gpt-5.4-mini, gpt-5.4-nano) names two
+ * chat-completion models and no embedding model, so ranking is done by asking
+ * the already-configured chat model to score each candidate's relevance to
+ * the query directly, via `scoreRelevance`, rather than by embedding the
+ * catalog once and ranking with cosine similarity.
  */
 export interface SemanticSearchDependencies {
-  catalogEmbeddings: CatalogEmbeddingEntry[];
-  embedQuery: (text: string) => Promise<number[]>;
+  catalog: ProductCard[];
+  scoreRelevance: (
+    queryText: string,
+    candidates: ProductCard[],
+  ) => Promise<Map<number, number>>;
 }
 
 export interface SemanticMatch {
@@ -35,40 +31,17 @@ export interface SemanticMatch {
  * a need the catalog does not carry returns nothing rather than the "least
  * bad" unrelated products dressed up as results.
  *
- * Raised 0.25 -> 0.35 after a user reported the product panel disagreeing
- * with the reply. The cause was this floor: asked for "hats" (DummyJSON has
- * none), ranking returned ten items including an eyeshadow palette, a
- * drinking glass and a motorcycle, all of which cleared 0.25. The model
- * correctly disowned them in prose while `ProductStage` rendered them as
- * results -- so the text said "no hats" next to ten confident product cards.
- *
- * 0.35 is measured, not guessed. Cosine similarity of the top match against
- * this catalog with text-embedding-3-small:
- *
- *   genuine match      "sunglasses" 0.642 · "fragrance for a woman" 0.509
- *                      "laptop" 0.437 · "footwear for running" 0.426
- *                      "shirt" 0.409 · "skin cream" 0.402
- *   nothing to find    "pants" 0.340 · "jet ski" 0.323 · "hat" 0.250
- *
- * The two populations separate cleanly either side of 0.35. It also drops the
- * weak tail on queries that DO match: "sunglasses" ranks five real sunglasses
- * at 0.42-0.64 and then decays to 0.258 by tenth place, which is where the
- * junk was coming from, and it rejects near-miss traps such as "Ice Cream"
- * (0.324) for "skin cream".
- *
- * The deliberate cost: very vague mood queries ("something cozy for a cold
- * winter night", top match 0.323) now return nothing instead of a loose
- * association. That is the honest answer -- this catalog has no cozy-winter
- * item -- and it correctly narrows semantic mode's value to what it actually
- * does better than literal search: paraphrase and synonym queries like
- * "fragrance for a woman" or "footwear for running", which substring matching
- * cannot serve at all.
+ * This floor is a prompted threshold, not a measured one: `scoreRelevance`
+ * instructs the model that 0.5 means "confident enough to show the user as a
+ * genuine match," so 0.5 is the natural cut line for the model's own scale,
+ * the same way 0.35 was the measured cut line for cosine similarity in the
+ * embedding-based version this replaced.
  */
-const MIN_SIMILARITY_SCORE = 0.35;
+const MIN_RELEVANCE_SCORE = 0.5;
 const DEFAULT_TOP_N = 10;
 
 /**
- * Ranks the whole cached catalog by embedding similarity to `queryText`,
+ * Ranks the whole cached catalog by model-judged relevance to `queryText`,
  * rather than calling any DummyJSON search/category endpoint -- semantic
  * mode intentionally bypasses literal substring matching entirely, since
  * that's the mechanism behind bugs like "belt" matching a watch strap.
@@ -78,27 +51,21 @@ export async function rankBySemanticSimilarity(
   dependencies: SemanticSearchDependencies,
   topN: number = DEFAULT_TOP_N,
 ): Promise<SemanticMatch[]> {
-  if (dependencies.catalogEmbeddings.length === 0) {
+  if (dependencies.catalog.length === 0) {
     return [];
   }
 
-  const queryEmbedding = await dependencies.embedQuery(queryText);
+  const scores = await dependencies.scoreRelevance(
+    queryText,
+    dependencies.catalog,
+  );
 
-  return dependencies.catalogEmbeddings
-    .map((entry): SemanticMatch => ({
-      product: entry.product,
-      score: cosineSimilarity(queryEmbedding, entry.embedding),
+  return dependencies.catalog
+    .map((product): SemanticMatch => ({
+      product,
+      score: scores.get(product.id) ?? 0,
     }))
-    .filter((match) => match.score >= MIN_SIMILARITY_SCORE)
+    .filter((match) => match.score >= MIN_RELEVANCE_SCORE)
     .sort((left, right) => right.score - left.score)
     .slice(0, topN);
-}
-
-/**
- * The exact text embedded for each catalog product -- exported so the
- * caller building the catalog-embedding cache (apps/api's AiService) embeds
- * the identical string shape this module ranks against.
- */
-export function buildProductEmbeddingText(product: ProductCard): string {
-  return `${product.title} ${product.description} ${product.category}`;
 }

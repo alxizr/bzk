@@ -258,6 +258,66 @@ describe('ConversationsService', () => {
     expect(result.messages).toHaveLength(2);
   });
 
+  // Bug found via live testing: a real Postgres instance rejects the
+  // Message.createMany insert with "Foreign key constraint violated on
+  // Message_conversationId_fkey" when nothing has upserted the Conversation
+  // row yet -- true on a brand-new conversation's very first persist call.
+  // These fakes don't enforce a real FK, so this test can't reproduce that
+  // failure directly; what it can and must verify is the call order that
+  // prevents it: upsertFromTranscript before createMany whenever there is no
+  // existing message history for this conversation id.
+  it('upserts the conversation before inserting messages on a brand-new conversation', async () => {
+    messagesRepo.findAllByConversation.mockResolvedValue([]);
+    const callOrder: string[] = [];
+    conversationsRepo.upsertFromTranscript.mockImplementation(
+      async (input: {
+        id: string;
+        sessionId: string;
+        title: string;
+        summary: string | null;
+        messageCount: number;
+        lastMessageAt: Date;
+      }) => {
+        callOrder.push('upsertFromTranscript');
+        return {
+          ...baseConversation,
+          id: input.id,
+          sessionId: input.sessionId,
+          title: input.title,
+          summary: input.summary,
+          messageCount: input.messageCount,
+          lastMessageAt: input.lastMessageAt.toISOString(),
+        };
+      },
+    );
+    messagesRepo.createMany.mockImplementation(async () => {
+      callOrder.push('createMany');
+      // Simulates the fixed conversation now existing for the post-insert
+      // read below.
+      messagesRepo.findAllByConversation.mockResolvedValue(messageFixtures);
+    });
+
+    const service = createService();
+    await service.persistTranscript({
+      conversationId: 'conversation-new',
+      sessionId: 'session-1',
+      messages: [
+        {
+          id: 'user-1',
+          role: 'user',
+          parts: [{ type: 'text', text: 'Best budget headphones' }],
+        },
+      ] as UIMessage[],
+    });
+
+    expect(callOrder).toEqual([
+      'upsertFromTranscript',
+      'createMany',
+      'upsertFromTranscript',
+    ]);
+    expect(conversationsRepo.upsertFromTranscript).toHaveBeenCalledTimes(2);
+  });
+
   it('creates, lists, and returns session-scoped conversations', async () => {
     const service = createService();
 

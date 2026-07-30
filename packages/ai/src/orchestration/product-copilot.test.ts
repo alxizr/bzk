@@ -154,7 +154,7 @@ describe('product copilot orchestration', () => {
     );
   });
 
-  it('ranks by semantic similarity instead of calling DummyJSON search when an embedding cache is available', async () => {
+  it('ranks by model-judged relevance instead of calling DummyJSON search when a catalog cache is available', async () => {
     const belt = {
       id: 1,
       title: 'Brown Leather Belt',
@@ -165,18 +165,18 @@ describe('product copilot orchestration', () => {
       brand: 'A',
       rating: 4.2,
     };
-    const embedQuery = vi.fn().mockResolvedValue([1, 0]);
+    const scoreRelevance = vi.fn().mockResolvedValue(new Map([[1, 0.9]]));
 
     const result = await executeProductIntent({
       intent: { kind: 'search', query: 'belt' },
       catalog,
       semanticSearch: {
-        catalogEmbeddings: [{ product: belt, embedding: [1, 0] }],
-        embedQuery,
+        catalog: [belt],
+        scoreRelevance,
       },
     });
 
-    expect(embedQuery).toHaveBeenCalledWith('belt');
+    expect(scoreRelevance).toHaveBeenCalledWith('belt', [belt]);
     expect(catalog.searchProducts).not.toHaveBeenCalled();
     expect(result).toMatchObject({
       kind: 'request',
@@ -195,28 +195,28 @@ describe('product copilot orchestration', () => {
       brand: 'A',
       rating: 4.0,
     };
-    const embedQuery = vi.fn().mockResolvedValue([1, 0]);
+    const scoreRelevance = vi.fn().mockResolvedValue(new Map([[2, 0.9]]));
 
     await executeProductIntent({
       intent: { kind: 'category', category: 'mens-shirts' },
       catalog,
       semanticSearch: {
-        catalogEmbeddings: [{ product: shirt, embedding: [1, 0] }],
-        embedQuery,
+        catalog: [shirt],
+        scoreRelevance,
       },
     });
 
-    expect(embedQuery).toHaveBeenCalledWith('mens shirts');
+    expect(scoreRelevance).toHaveBeenCalledWith('mens shirts', [shirt]);
     expect(catalog.getProductsByCategory).not.toHaveBeenCalled();
   });
 
   it('falls back to keyword category search when semantic ranking finds nothing for a category', async () => {
     // Found live-testing a 40-conversation keyword-vs-semantic batch: a
     // generic category term ("electronics", not a real DummyJSON slug)
-    // scored below MIN_SIMILARITY_SCORE against every product, so semantic
+    // scored below MIN_RELEVANCE_SCORE against every product, so semantic
     // mode returned zero matches with no recovery -- unlike keyword mode's
     // existing empty-category retry-as-search fallback (E4-T4).
-    const embedQuery = vi.fn().mockResolvedValue([1, 0]);
+    const scoreRelevance = vi.fn().mockResolvedValue(new Map());
     catalog.getProductsByCategory.mockResolvedValueOnce({
       products: [
         {
@@ -239,28 +239,28 @@ describe('product copilot orchestration', () => {
       intent: { kind: 'category', category: 'electronics' },
       catalog,
       semanticSearch: {
-        // No embedded product scores above the similarity floor for
-        // "electronics" -- the ranker returns nothing.
-        catalogEmbeddings: [
+        // No candidate scores above the relevance floor for "electronics" --
+        // the ranker returns nothing.
+        catalog: [
           {
-            product: {
-              id: 2,
-              title: 'Blue Shirt',
-              description: 'A shirt.',
-              category: 'mens-shirts',
-              price: 20,
-              thumbnail: 'shirt.png',
-              brand: 'A',
-              rating: 4.0,
-            },
-            embedding: [0, 1],
+            id: 2,
+            title: 'Blue Shirt',
+            description: 'A shirt.',
+            category: 'mens-shirts',
+            price: 20,
+            thumbnail: 'shirt.png',
+            brand: 'A',
+            rating: 4.0,
           },
         ],
-        embedQuery,
+        scoreRelevance,
       },
     });
 
-    expect(embedQuery).toHaveBeenCalledWith('electronics');
+    expect(scoreRelevance).toHaveBeenCalledWith(
+      'electronics',
+      expect.any(Array),
+    );
     expect(catalog.getProductsByCategory).toHaveBeenCalledWith(
       'electronics',
       expect.objectContaining({ limit: 12, skip: 0 }),
@@ -391,15 +391,15 @@ describe('product copilot orchestration', () => {
       images: [],
       thumbnail: 'phone.png',
     });
-    const embedQuery = vi.fn();
+    const scoreRelevance = vi.fn();
 
     const result = await executeProductIntent({
       intent: { kind: 'single-item', productId: 42 },
       catalog,
-      semanticSearch: { catalogEmbeddings: [], embedQuery },
+      semanticSearch: { catalog: [], scoreRelevance },
     });
 
-    expect(embedQuery).not.toHaveBeenCalled();
+    expect(scoreRelevance).not.toHaveBeenCalled();
     expect(catalog.getProductById).toHaveBeenCalledWith(42);
     expect(result).toMatchObject({
       kind: 'request',

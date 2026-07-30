@@ -33,3 +33,6 @@ packages/db/prisma/*.db
 # AGENTS.md is intentionally NOT ignored -- it is the setup/working guide.
 docs/subagents.md
 docs/audit/
+
+# Claude Code session/tooling state (worktrees, etc.) -- not project content.
+.claude/

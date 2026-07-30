@@ -350,8 +350,8 @@ async function executeProductRetrievalRequest(
       // Found live-testing a 40-conversation keyword-vs-semantic batch: a
       // generic/umbrella category term (e.g. "electronics", not a real
       // DummyJSON slug like "smartphones") can rank below
-      // MIN_SIMILARITY_SCORE against every product's embedded text, same as
-      // a literal category endpoint can come back empty. Semantic mode had
+      // MIN_RELEVANCE_SCORE against every product, same as a literal
+      // category endpoint can come back empty. Semantic mode had
       // no recovery for this -- it just reported zero results, which the
       // model then read as off-catalog with no substitution attempt at
       // all, while keyword mode's retry-as-search fallback below already

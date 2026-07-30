@@ -26,9 +26,10 @@ export interface ProductCopilotStreamInput {
   // caller could not fetch the list -- the prompt falls back to its prior,
   // unconstrained wording rather than failing the turn.
   categorySlugs?: string[] | undefined;
-  // Present when the caller successfully built a catalog embedding cache.
-  // Absent means this turn falls back to DummyJSON's own literal search (see
-  // executeProductRetrievalRequest) rather than failing the whole turn.
+  // Present when the caller successfully built a catalog cache to rank
+  // against. Absent means this turn falls back to DummyJSON's own literal
+  // search (see executeProductRetrievalRequest) rather than failing the
+  // whole turn.
   semanticSearch?: SemanticSearchDependencies | undefined;
   // Derived server-side from the persisted transcript; what a 'total' intent
   // is computed from. See ProductCopilotExecutionInput.priorProductGroups.

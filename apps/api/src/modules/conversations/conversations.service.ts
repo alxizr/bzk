@@ -177,6 +177,31 @@ export class ConversationsService {
         (record) => !existingIds.has(record.id),
       );
 
+      // Bug found via live testing: a brand-new conversation's first turn has
+      // no Conversation row yet -- only the upsertFromTranscript call below,
+      // after createMany, ever creates one. Message.conversationId is a real
+      // Postgres foreign key, so inserting messages before that row exists
+      // fails with "Foreign key constraint violated on
+      // Message_conversationId_fkey" the first time any caller reaches
+      // /api/ai/chat without first creating the conversation via a separate
+      // call. The web client always calls createConversation() first, which
+      // is why this never surfaced through the UI -- only a client that
+      // (legitimately, per this endpoint's own randomUUID() default) calls
+      // chat directly for a new id hits it. `existingMessages.length === 0`
+      // is exactly "this is the first persist call for this id", the only
+      // case the row might not exist yet; the values here are a throwaway
+      // pre-insert snapshot, immediately overwritten by the real upsert below.
+      if (existingMessages.length === 0) {
+        await repos.conversations.upsertFromTranscript({
+          id: input.conversationId,
+          sessionId: input.sessionId,
+          title,
+          summary,
+          messageCount: 0,
+          lastMessageAt: new Date(),
+        });
+      }
+
       await repos.messages.createMany(input.conversationId, newRecords);
 
       const messages = await repos.messages.findAllByConversation(

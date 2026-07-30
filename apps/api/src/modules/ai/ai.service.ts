@@ -7,19 +7,16 @@ import {
   Inject,
 } from '@nestjs/common';
 import { createOpenAI } from '@ai-sdk/openai';
-import { embed, embedMany } from 'ai';
+import { generateObject } from 'ai';
+import { z } from 'zod';
 
 import type {
-  CatalogEmbeddingEntry,
   ProductCopilotStreamResult,
   ProductRetrievalContext,
   SemanticSearchDependencies,
 } from '@bzk/ai';
-import {
-  buildProductEmbeddingText,
-  DEFAULT_DUMMYJSON_SELECT_FIELDS,
-} from '@bzk/ai';
-import type { ProductWidgetGroup } from '@bzk/contracts';
+import { DEFAULT_DUMMYJSON_SELECT_FIELDS } from '@bzk/ai';
+import type { ProductCard, ProductWidgetGroup } from '@bzk/contracts';
 import {
   createDummyJsonClient,
   type DummyJsonClient,
@@ -46,13 +43,67 @@ const CATEGORY_SLUG_CACHE_TTL_MS = 5 * 60 * 1000;
 const DUMMYJSON_TIMEOUT_MS = 5000;
 
 // Semantic retrieval mode (found live-testing, per explicit user request):
-// embeds the whole catalog once and ranks by cosine similarity instead of
-// DummyJSON's literal substring search. Longer TTL than the category cache
-// -- rebuilding embeddings for ~194 products is a real (if cheap, ~$0.0002
-// total) OpenAI call, not worth repeating every 5 minutes for a catalog
-// that essentially never changes locally.
-const CATALOG_EMBEDDING_CACHE_TTL_MS = 30 * 60 * 1000;
-const EMBEDDING_MODEL_ID = 'text-embedding-3-small';
+// ranks the catalog by relevance to the query instead of DummyJSON's literal
+// substring search. Reuses the same chat model already configured for the
+// conversation (gpt-5.4-mini or gpt-5.4-nano -- the assignment's allowed-
+// model list has no embedding model in it, so ranking asks that same chat
+// model to score candidates directly rather than embedding the catalog and
+// ranking by cosine similarity). Longer TTL than the category cache -- this
+// only caches the product list itself (a single cheap DummyJSON call), not
+// anything OpenAI-priced, but there is still no reason to refetch it every 5
+// minutes for a catalog that essentially never changes locally.
+const CATALOG_CACHE_TTL_MS = 30 * 60 * 1000;
+
+const relevanceResponseSchema = z.object({
+  matches: z.array(
+    z.object({
+      id: z.number(),
+      score: z.number().min(0).max(1),
+    }),
+  ),
+});
+
+type RelevanceScoringModel = Parameters<typeof generateObject>[0]['model'];
+
+// The model is asked to score meaning, not text overlap -- the same
+// distinction the old embedding text deliberately made by never including
+// price, and the same bug class this guards against ("belt" literally
+// matching a watch strap description). Products the model considers
+// irrelevant are simply omitted rather than scored explicitly; a missing id
+// is treated as score 0 by rankBySemanticSimilarity.
+async function scoreProductRelevance(
+  model: RelevanceScoringModel,
+  queryText: string,
+  candidates: ProductCard[],
+): Promise<Map<number, number>> {
+  const catalogLines = candidates
+    .map(
+      (product) =>
+        `${product.id}: ${product.title} -- ${product.description} (${product.category})`,
+    )
+    .join('\n');
+
+  const { object } = await generateObject({
+    model,
+    schema: relevanceResponseSchema,
+    prompt: [
+      `User is looking for: "${queryText}"`,
+      '',
+      'Catalog (id: title -- description (category)):',
+      catalogLines,
+      '',
+      'Score how well each product genuinely matches what the user is looking' +
+        ' for, from 0.0 (unrelated) to 1.0 (exactly it). Judge meaning, not' +
+        ' shared words -- e.g. a "belt" search should not score a watch highly' +
+        ' just because its description mentions a leather belt strap. Only' +
+        ' include a product if you would confidently show it to the user as a' +
+        ' real match (score 0.5 or higher); omit everything else rather than' +
+        ' scoring it low.',
+    ].join('\n'),
+  });
+
+  return new Map(object.matches.map((match) => [match.id, match.score]));
+}
 
 @Injectable()
 export class AiService {
@@ -61,10 +112,8 @@ export class AiService {
   private readonly turnLimiter = new ConversationTurnLimiter();
   private categorySlugCache: { slugs: string[]; fetchedAt: number } | null =
     null;
-  private catalogEmbeddingCache: {
-    entries: CatalogEmbeddingEntry[];
-    fetchedAt: number;
-  } | null = null;
+  private catalogCache: { entries: ProductCard[]; fetchedAt: number } | null =
+    null;
 
   constructor(@Inject(APP_CONFIG) private readonly config: AppConfig) {
     this.catalog = createDummyJsonClient({
@@ -115,9 +164,9 @@ export class AiService {
     );
 
     // Semantic ranking is the only text-retrieval strategy. Undefined when the
-    // embedding cache could not be built, which falls back to DummyJSON's own
+    // catalog cache could not be built, which falls back to DummyJSON's own
     // literal search for this turn rather than failing it.
-    const semanticSearch = await this.buildSemanticSearchDependencies();
+    const semanticSearch = await this.buildSemanticSearchDependencies(model);
 
     return createProductCopilotStream({
       model,
@@ -160,53 +209,37 @@ export class AiService {
   }
 
   // Returns undefined (rather than throwing) whenever semantic ranking isn't
-  // actually available this turn -- missing key, or a catalog/embedding fetch
-  // that failed with no prior cache. executeProductRetrievalRequest treats a
+  // actually available this turn -- missing key, or a catalog fetch that
+  // failed with no prior cache. executeProductRetrievalRequest treats a
   // missing semanticSearch dependency as "use DummyJSON's own literal search",
-  // so the turn still succeeds, just with weaker retrieval. Built at most once
-  // per TTL window, so the embedding cost is paid on the first turn after a
-  // cold start and then amortized.
-  private async buildSemanticSearchDependencies(): Promise<
-    SemanticSearchDependencies | undefined
-  > {
+  // so the turn still succeeds, just with weaker retrieval.
+  private async buildSemanticSearchDependencies(
+    model: RelevanceScoringModel,
+  ): Promise<SemanticSearchDependencies | undefined> {
     if (!this.config.openAiApiKey) {
       return undefined;
     }
 
-    const catalogEmbeddings = await this.getCatalogEmbeddings();
-    if (catalogEmbeddings.length === 0) {
+    const catalog = await this.getCatalogProducts();
+    if (catalog.length === 0) {
       return undefined;
     }
 
-    const embeddingModel = createOpenAI({
-      apiKey: this.config.openAiApiKey,
-    }).embedding(EMBEDDING_MODEL_ID);
-
     return {
-      catalogEmbeddings,
-      embedQuery: async (text: string) => {
-        const { embedding } = await embed({
-          model: embeddingModel,
-          value: text,
-        });
-        return embedding;
-      },
+      catalog,
+      scoreRelevance: (queryText, candidates) =>
+        scoreProductRelevance(model, queryText, candidates),
     };
   }
 
-  private async getCatalogEmbeddings(): Promise<CatalogEmbeddingEntry[]> {
+  private async getCatalogProducts(): Promise<ProductCard[]> {
     const now = Date.now();
 
     if (
-      this.catalogEmbeddingCache &&
-      now - this.catalogEmbeddingCache.fetchedAt <
-        CATALOG_EMBEDDING_CACHE_TTL_MS
+      this.catalogCache &&
+      now - this.catalogCache.fetchedAt < CATALOG_CACHE_TTL_MS
     ) {
-      return this.catalogEmbeddingCache.entries;
-    }
-
-    if (!this.config.openAiApiKey) {
-      return this.catalogEmbeddingCache?.entries ?? [];
+      return this.catalogCache.entries;
     }
 
     try {
@@ -220,31 +253,17 @@ export class AiService {
         select: DEFAULT_DUMMYJSON_SELECT_FIELDS,
       });
 
-      const embeddingModel = createOpenAI({
-        apiKey: this.config.openAiApiKey,
-      }).embedding(EMBEDDING_MODEL_ID);
-      const { embeddings } = await embedMany({
-        model: embeddingModel,
-        values: collection.products.map(buildProductEmbeddingText),
-      });
-
-      const entries: CatalogEmbeddingEntry[] = collection.products.map(
-        (product, index) => ({
-          product,
-          embedding: embeddings[index] ?? [],
-        }),
-      );
-      this.catalogEmbeddingCache = { entries, fetchedAt: now };
-      return entries;
+      this.catalogCache = { entries: collection.products, fetchedAt: now };
+      return collection.products;
     } catch (error) {
       // A stale-but-present cache is still usable for semantic search;
       // only give up on the mode entirely (caller falls back to keyword)
-      // if nothing has ever been built successfully.
+      // if nothing has ever been fetched successfully.
       this.logger.warn(
-        `Failed to build catalog embeddings for semantic search; ${this.catalogEmbeddingCache ? 'serving stale cache' : 'falling back to keyword search this turn'}.`,
+        `Failed to fetch DummyJSON catalog for semantic ranking; ${this.catalogCache ? 'serving stale cache' : 'falling back to keyword search this turn'}.`,
         error instanceof Error ? error.stack : undefined,
       );
-      return this.catalogEmbeddingCache?.entries ?? [];
+      return this.catalogCache?.entries ?? [];
     }
   }
 }

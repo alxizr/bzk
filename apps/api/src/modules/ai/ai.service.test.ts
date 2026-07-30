@@ -29,28 +29,26 @@ vi.mock('../../infrastructure/dummyjson/index.js', () => ({
     createDummyJsonClient(...(args as [])),
 }));
 
-const embeddingModel = { modelId: 'mock-embedding-model' };
-const embeddingFactory = vi.fn(() => embeddingModel);
-const modelFactory = Object.assign(
-  vi.fn(() => ({ modelId: 'mock-model' })),
-  {
-    embedding: embeddingFactory,
-  },
-);
+const modelFactory = vi.fn(() => ({ modelId: 'mock-model' }));
 const createOpenAI = vi.fn(() => modelFactory);
 
 vi.mock('@ai-sdk/openai', () => ({
   createOpenAI: (...args: unknown[]) => createOpenAI(...(args as [])),
 }));
 
-const embedMany = vi.fn(async () => ({ embeddings: [[1, 0]] }));
+const generateObject = vi.fn(
+  async (
+    ..._args: unknown[]
+  ): Promise<{ object: { matches: { id: number; score: number }[] } }> => ({
+    object: { matches: [] },
+  }),
+);
 
 vi.mock('ai', () => ({
-  embed: vi.fn(async () => ({ embedding: [1, 0] })),
-  embedMany: (...args: unknown[]) => embedMany(...(args as [])),
+  generateObject: (...args: unknown[]) => generateObject(...(args as [])),
 }));
 
-const createProductCopilotStream = vi.fn(async () => ({
+const createProductCopilotStream = vi.fn(async (..._args: unknown[]) => ({
   stream: {},
   consumeStream: vi.fn(),
 }));
@@ -58,15 +56,6 @@ const createProductCopilotStream = vi.fn(async () => ({
 vi.mock('@bzk/ai', () => ({
   createProductCopilotStream: (...args: unknown[]) =>
     createProductCopilotStream(...(args as [])),
-  // Real, simple implementations rather than another layer of mocking --
-  // both are pure and small enough that reimplementing them here is safer
-  // than the mock silently returning undefined for a function AiService
-  // actually calls (`collection.products.map(buildProductEmbeddingText)`).
-  buildProductEmbeddingText: (product: {
-    title: string;
-    description: string;
-    category: string;
-  }) => `${product.title} ${product.description} ${product.category}`,
   DEFAULT_DUMMYJSON_SELECT_FIELDS: [
     'id',
     'title',
@@ -118,11 +107,10 @@ describe('AiService.streamChat turn ceiling (E6-T11, finding H13)', () => {
     }
 
     expect(createProductCopilotStream).toHaveBeenCalledTimes(30);
-    // Not asserted as a fixed number: createOpenAI is now constructed more than
-    // once per turn (the chat model, plus the embedding model for semantic
-    // ranking, plus once more on the cold turn that builds the catalog cache).
-    // What matters is that the refused turn adds none of them.
-    const openAiConstructionsBeforeRefusal = createOpenAI.mock.calls.length;
+    // One createOpenAI construction per turn (the chat model, reused for both
+    // streaming and semantic relevance scoring -- there is no separate
+    // embedding client to construct).
+    expect(createOpenAI).toHaveBeenCalledTimes(30);
 
     await expect(
       service.streamChat(request, undefined, 'conversation-a'),
@@ -131,9 +119,7 @@ describe('AiService.streamChat turn ceiling (E6-T11, finding H13)', () => {
     });
 
     // The refusal must short-circuit before any OpenAI/model construction.
-    expect(createOpenAI).toHaveBeenCalledTimes(
-      openAiConstructionsBeforeRefusal,
-    );
+    expect(createOpenAI).toHaveBeenCalledTimes(30);
     expect(createProductCopilotStream).toHaveBeenCalledTimes(30);
   });
 
@@ -166,15 +152,14 @@ describe('AiService.streamChat retrieval method', () => {
   beforeEach(() => {
     createOpenAI.mockClear();
     modelFactory.mockClear();
-    embeddingFactory.mockClear();
+    generateObject.mockClear();
     createProductCopilotStream.mockClear();
     createDummyJsonClient.mockClear();
     getCategoryList.mockClear();
     getProducts.mockClear();
-    embedMany.mockClear();
   });
 
-  it('builds a catalog embedding cache and passes it through', async () => {
+  it('builds a catalog cache and passes it through with a working relevance scorer', async () => {
     const service = new AiService(baseConfig);
 
     await service.streamChat(request, undefined, 'conv-semantic');
@@ -182,32 +167,55 @@ describe('AiService.streamChat retrieval method', () => {
     expect(getProducts).toHaveBeenCalledWith(
       expect.objectContaining({ limit: 0 }),
     );
-    expect(embedMany).toHaveBeenCalledTimes(1);
     expect(createProductCopilotStream).toHaveBeenCalledWith(
       expect.objectContaining({
         semanticSearch: expect.objectContaining({
-          catalogEmbeddings: [
-            expect.objectContaining({
-              product: expect.objectContaining({ title: 'Brown Leather Belt' }),
-              embedding: [1, 0],
-            }),
+          catalog: [
+            expect.objectContaining({ title: 'Brown Leather Belt' }),
           ],
+          scoreRelevance: expect.any(Function),
         }),
       }),
     );
+
+    // The scorer is a thin wrapper around generateObject using the same chat
+    // model already built for this turn -- no separate embedding client.
+    generateObject.mockResolvedValueOnce({
+      object: { matches: [{ id: 1, score: 0.9 }] },
+    });
+    const { semanticSearch } = createProductCopilotStream.mock
+      .calls[0]?.[0] as {
+      semanticSearch: {
+        catalog: { id: number }[];
+        scoreRelevance: (
+          query: string,
+          candidates: unknown[],
+        ) => Promise<Map<number, number>>;
+      };
+    };
+    const scores = await semanticSearch.scoreRelevance('belt', [
+      semanticSearch.catalog[0],
+    ]);
+
+    expect(generateObject).toHaveBeenCalledWith(
+      expect.objectContaining({
+        model: { modelId: 'mock-model' },
+        prompt: expect.stringContaining('belt'),
+      }),
+    );
+    expect(scores.get(1)).toBe(0.9);
   });
 
-  it('caches the catalog embeddings across turns instead of rebuilding them every time', async () => {
+  it('caches the catalog across turns instead of rebuilding them every time', async () => {
     const service = new AiService(baseConfig);
 
     await service.streamChat(request, undefined, 'conv-cache-1');
     await service.streamChat(request, undefined, 'conv-cache-2');
 
     expect(getProducts).toHaveBeenCalledTimes(1);
-    expect(embedMany).toHaveBeenCalledTimes(1);
   });
 
-  it('falls back to semanticSearch: undefined when building the catalog embedding cache fails with nothing to fall back on', async () => {
+  it('falls back to semanticSearch: undefined when building the catalog cache fails with nothing to fall back on', async () => {
     getProducts.mockRejectedValueOnce(new Error('DummyJSON unreachable'));
     const service = new AiService(baseConfig);
 
